@@ -426,6 +426,8 @@ class ProcessLiveKitWorkerPool:
         raw, job_ids, session_ids, compatibility_keys = self._trace_motivation_context(event)
         if not isinstance(raw, dict) or raw.get("outcome") != "ok" or raw.get("error"):
             return
+        if raw.get("motivation_boundary", raw.get("event_type") == "model_dispatch") is not True:
+            return
         if not job_ids and not session_ids:
             return
         callback = getattr(getattr(self, "_event_sink", None), "on_motivation_compute_complete", None)

@@ -197,6 +197,25 @@ class _PolicyBatch:
     activate_on_pop: tuple[bool, ...] = ()
 
 
+@dataclass
+class _StepLaneTask:
+    """One admitted chunk advancing through DiT-step boundaries."""
+
+    state: _ABotWorldLiveKitSession
+    controls: dict[str, bool]
+    member: _PolicyBatchMember
+    trace: dict[str, Any]
+    selected_at: float
+    urgent: bool
+    first_step_at: float | None = None
+    last_step_completed_at: float | None = None
+    model_seconds: float = 0.0
+    physical_waves: int = 0
+    physical_rows: int = 0
+    steps: int = 0
+    last_wave_size: int = 0
+
+
 @dataclass(frozen=True)
 class _AsyncChunkOutput:
     """One ordered frame-conversion result waiting for publication."""
@@ -279,7 +298,16 @@ class ABotWorldLiveKitService:
         publisher_frame_credit_guard_ms: float = 50.0,
         idle_suspension_seconds: float = 5.0,
         scheduler_mode: str = "batched",
+        execution_granularity: str = "chunk",
+        step_preempt_urgent: bool = True,
+        step_max_batch_size: int | None = None,
     ) -> None:
+        if execution_granularity not in {"chunk", "step"}:
+            raise ValueError("execution_granularity must be 'chunk' or 'step'")
+        if step_max_batch_size is not None and (
+            isinstance(step_max_batch_size, bool) or not isinstance(step_max_batch_size, int) or step_max_batch_size < 1
+        ):
+            raise ValueError("step_max_batch_size must be a positive integer or None")
         if not isinstance(model_capabilities, ModelServingCapabilities):
             raise TypeError("model_capabilities must be a ModelServingCapabilities instance")
         if batch_compatibility_provider is not None and not isinstance(
@@ -400,6 +428,24 @@ class ABotWorldLiveKitService:
         self.publisher_frame_credit_guard_seconds = float(publisher_frame_credit_guard_ms) / 1000.0
         self.idle_suspension_seconds = float(idle_suspension_seconds)
         self.scheduler_mode = scheduler_mode
+        # ``step`` replaces the whole-chunk physical lane with a DiT-step lane:
+        # chunks are admitted as resumable latent-step tasks and the scheduler
+        # re-selects which tasks advance at every complete DiT forward.
+        self.execution_granularity = execution_granularity
+        self.step_preempt_urgent = bool(step_preempt_urgent)
+        self.step_max_batch_size = (
+            min(max_batch_size, 2) if step_max_batch_size is None else int(step_max_batch_size)
+        )
+        if self.step_max_batch_size > max_batch_size:
+            raise ValueError("step_max_batch_size cannot exceed max_batch_size")
+        self._step_runtime_lock = threading.Lock()
+        self._step_runtime: Any | None = None
+        self._step_tasks: dict[str, _StepLaneTask] = {}
+        self._step_policy_backlog: list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember, bool]] = []
+        self._step_last_controls: dict[str, frozenset[str]] = {}
+        self._step_waves = 0
+        self._step_preemptive_waves = 0
+        self._step_rows = 0
         self._sessions: dict[str, _ABotWorldLiveKitSession] = {}
         self._round_robin_order: deque[str] = deque()
         self._sessions_lock = threading.RLock()
@@ -450,8 +496,33 @@ class ABotWorldLiveKitService:
     def start(self) -> None:
         """Preload weights and start the sole GPU scheduling thread."""
         self.pipeline.preload_models()
+        self._ensure_step_runtime()
         self._ensure_scheduler_started()
         logger.info("ABotWorldLiveKitService TurboServe scheduler started")
+
+    def _ensure_step_runtime(self) -> Any | None:
+        """Create the single-GPU, eager latent-step runtime used by step mode."""
+        if self.execution_granularity != "step":
+            return None
+        with self._step_runtime_lock:
+            if self._step_runtime is None:
+                # Slots count whole latent rows: one F=3 chunk occupies three.
+                self._step_runtime = self.create_latent_step_runtime(
+                    max_batch_size=3 * self.step_max_batch_size,
+                    backend="eager",
+                )
+            return self._step_runtime
+
+    def _close_pipeline_session(self, pipeline_session: ABotWorldInteractiveSession) -> None:
+        runtime = self._step_runtime
+        if runtime is not None and getattr(pipeline_session, "latent_runtime_owner", None) is runtime:
+            runtime.release_session(pipeline_session.session_id, materialize=False)
+        else:
+            self.pipeline.close_interactive_session(pipeline_session)
+
+    def _require_chunk_granularity(self, operation: str) -> None:
+        if getattr(self, "execution_granularity", "chunk") == "step":
+            raise RuntimeError(f"ABot {operation} is not supported in step execution mode")
 
     def create_latent_step_runtime(
         self,
@@ -615,6 +686,8 @@ class ABotWorldLiveKitService:
             "max_batch_size": self.max_batch_size,
             "effective_max_batch_size": effective_batch_size,
             "scheduler_mode": self.scheduler_mode,
+            "execution_granularity": getattr(self, "execution_granularity", "chunk"),
+            "step_max_batch_size": getattr(self, "step_max_batch_size", None),
         }
         self._capacity_profile = profile
         return dict(profile)
@@ -707,7 +780,13 @@ class ABotWorldLiveKitService:
         if delivery_mode not in {"latest", "lossless"}:
             raise ValueError("delivery_mode must be 'latest' or 'lossless'")
         seed = int(config.get("seed", self.default_session_config.get("seed", 42)))
-        pipeline_session = self.pipeline.create_interactive_session(image, prompt, seed=seed, session_id=session_id)
+        step_runtime = self._ensure_step_runtime()
+        if step_runtime is not None:
+            if control_latent_frames != 3:
+                raise ValueError("ABot step execution currently requires control_latent_frames=3")
+            pipeline_session = step_runtime.create_session(image, prompt, seed=seed, session_id=session_id)
+        else:
+            pipeline_session = self.pipeline.create_interactive_session(image, prompt, seed=seed, session_id=session_id)
         state = _ABotWorldLiveKitSession(
             session_id=session_id,
             pipeline_session=pipeline_session,
@@ -722,11 +801,11 @@ class ABotWorldLiveKitService:
         )
         with self._scheduler_condition:
             if session_id in self._sessions:
-                self.pipeline.close_interactive_session(pipeline_session)
+                self._close_pipeline_session(pipeline_session)
                 raise ValueError(f"ABot session {session_id!r} already exists")
             capacity = int(self._capacity_profile["effective_capacity"]) if self._capacity_profile else 1
             if len(self._sessions) >= capacity:
-                self.pipeline.close_interactive_session(pipeline_session)
+                self._close_pipeline_session(pipeline_session)
                 raise RuntimeError(f"ABot retained-session capacity is exhausted (capacity={capacity})")
             self._sessions[session_id] = state
             self._round_robin_order.append(session_id)
@@ -1004,17 +1083,24 @@ class ABotWorldLiveKitService:
                 state.ready_since = None
                 state.output_available_event.set()
             self._scheduler_condition.notify_all()
-            while state.in_flight:
+            while True:
+                with state.lock:
+                    pending_async = bool(state.pending_async_outputs)
+                    in_flight = state.in_flight
+                if not in_flight and not pending_async:
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    logger.warning("ABot session did not reach a chunk boundary before close timeout: %s", session_id)
+                    logger.warning("ABot session did not drain at close boundary before timeout: %s", session_id)
                     return
-                self._scheduler_condition.wait(remaining)
+                self._drain_async_output(state)
+                self._scheduler_condition.wait(min(remaining, 0.05))
             self._sessions.pop(session_id, None)
             self._migration_tensor_layouts.pop(session_id, None)
+            self._step_last_controls.pop(session_id, None)
             self._discard_from_round_robin(session_id)
         self._workload_detector.record_departure(session_id)
-        self.pipeline.close_interactive_session(state.pipeline_session)
+        self._close_pipeline_session(state.pipeline_session)
 
     def prepare_migration(
         self,
@@ -1280,6 +1366,7 @@ class ABotWorldLiveKitService:
         migration_layer_readiness: Any | None = None,
     ) -> str:
         """Install target-GPU tensors received by NCCL without a CPU snapshot copy."""
+        self._require_chunk_granularity("session migration")
         payload = rebuild_tensor_tree(metadata["tensor_skeleton"], dict(tensor_leaves))
         # ``prepare_migration_nccl_metadata`` carries KV cursors as ordinary
         # control values.  Normalize them back to device tensors so the
@@ -1378,6 +1465,7 @@ class ABotWorldLiveKitService:
         wait_for_output_queue: bool = True,
         wait_for_publisher: bool = True,
     ) -> _ABotWorldLiveKitSession:
+        self._require_chunk_granularity("session migration")
         effective_timeout = self.close_timeout if timeout is None else timeout
         deadline = time.monotonic() + effective_timeout
         with self._scheduler_condition:
@@ -1449,6 +1537,7 @@ class ABotWorldLiveKitService:
         ownership_epoch: int | None = None,
     ) -> str:
         """Install a prepared migration bundle without emitting another preview."""
+        self._require_chunk_granularity("session migration")
         self._ensure_scheduler_started()
         with self._scheduler_condition:
             capacity = int(self._capacity_profile["effective_capacity"]) if self._capacity_profile else 1
@@ -1752,6 +1841,8 @@ class ABotWorldLiveKitService:
         stage_metrics: Mapping[str, object],
         outcome: str,
         error: str | None = None,
+        event_type: str = "model_dispatch",
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         """Forward an audit record without ever changing serving behavior."""
         callback = getattr(self, "_dispatch_trace_callback", None)
@@ -1763,7 +1854,8 @@ class ABotWorldLiveKitService:
         mode = int(mode_value) if mode_value is not None else None
         record = {
             "schema_version": 1,
-            "event_type": "model_dispatch",
+            "event_type": event_type,
+            "motivation_boundary": event_type == "model_dispatch",
             "trace_sequence": sequence,
             "scheduler_mode": self.scheduler_mode,
             "selected_monotonic_seconds": selected_at,
@@ -1795,6 +1887,8 @@ class ABotWorldLiveKitService:
             "outcome": outcome,
             "error": error,
         }
+        if extra:
+            record.update(dict(extra))
         try:
             callback(record)
         except Exception:
@@ -1813,7 +1907,390 @@ class ABotWorldLiveKitService:
             )
             self._scheduler_thread.start()
 
+    def _step_scheduler_loop(self) -> None:
+        """Advance admitted chunks one complete DiT forward at a time.
+
+        Every iteration (1) admits newly ready sessions and queued policy
+        leases as resumable F=3 latent-step tasks, then (2) runs one physical
+        wave.  A task whose controls differ from its session's previous chunk
+        is urgent; with ``step_preempt_urgent`` the wave contains only urgent
+        tasks, so other tasks pause at their step boundary and resume in a
+        later wave.  Otherwise every compatible task is batched, mixing
+        diffusion steps.  A session never has two tasks, so a newer intent of
+        a running session waits for that chunk to finish.
+        """
+        runtime = self._ensure_step_runtime()
+        assert runtime is not None
+        try:
+            while True:
+                admissions: list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember]] = []
+                with self._scheduler_condition:
+                    if self._scheduler_stopping:
+                        return
+                    if self._scheduler_paused:
+                        self._scheduler_condition.wait(timeout=0.05)
+                        continue
+                    now = time.monotonic()
+                    self._expire_idle_controls_locked(now)
+                    while self._policy_batches:
+                        policy_batch = self._policy_batches.popleft()
+                        activation = policy_batch.activate_on_pop or (False,) * len(policy_batch.states)
+                        self._step_policy_backlog.extend(
+                            zip(policy_batch.states, policy_batch.controls, policy_batch.members, activation, strict=True)
+                        )
+                    # A lease for a session whose previous chunk is still
+                    # stepping waits here; one session never owns two tasks.
+                    retained = []
+                    admitted_ids: set[str] = set()
+                    admission_limit = max(1, int(self.step_max_batch_size))
+                    for state, applied, member, activate_later in self._step_policy_backlog:
+                        if (
+                            state.session_id in self._step_tasks
+                            or state.session_id in admitted_ids
+                            or len(self._step_tasks) + len(admissions) >= admission_limit
+                        ):
+                            retained.append((state, applied, member, activate_later))
+                            continue
+                        with state.lock:
+                            if not state.active:
+                                state.in_flight = False
+                                continue
+                            if activate_later:
+                                self._activate_policy_state(
+                                    state,
+                                    applied,
+                                    {"job_id": member.job_id, "kind": member.kind, "fidelity": member.fidelity},
+                                    now=now,
+                                )
+                        admissions.append((state, applied, member))
+                        admitted_ids.add(state.session_id)
+                    self._step_policy_backlog = retained
+                    if len(self._step_tasks) + len(admissions) < admission_limit:
+                        for state in self._ready_sessions(now):
+                            if len(self._step_tasks) + len(admissions) >= admission_limit:
+                                break
+                            with state.lock:
+                                if state.session_id in self._step_tasks or state.session_id in admitted_ids:
+                                    continue
+                                state.in_flight = True
+                                applied = {key: True for key in state.controls}
+                                member = _PolicyBatchMember(
+                                    job_id=state.motivation_job_id,
+                                    kind=state.motivation_kind,
+                                    fidelity=state.motivation_fidelity,
+                                    ready_at=state.ready_since,
+                                )
+                            admissions.append((state, applied, member))
+                            admitted_ids.add(state.session_id)
+                    suspend_candidate = None
+                    if not admissions and not self._step_tasks:
+                        for state in self._sessions.values():
+                            with state.lock:
+                                can_park = (
+                                    state.active
+                                    and not state.controls
+                                    and not state.motivation_one_shot
+                                    and not state.in_flight
+                                    and not state.migrating
+                                    and state.pipeline_session.is_resident
+                                    and not state.pending_async_outputs
+                                    and now - state.last_control_at >= self.idle_suspension_seconds
+                                )
+                            if can_park:
+                                suspend_candidate = state
+                                break
+                        if suspend_candidate is None:
+                            timeout = self._next_scheduler_wake_seconds(now)
+                            if self._step_policy_backlog:
+                                timeout = min(timeout, 0.005)
+                            self._scheduler_condition.wait(timeout=timeout)
+                            continue
+                if suspend_candidate is not None:
+                    try:
+                        runtime.park_session(suspend_candidate.session_id)
+                        suspend_candidate.pipeline_session.lifecycle = ABotWorldSessionLifecycle.SUSPENDED
+                    except Exception:
+                        logger.exception("Failed to park ABot step session %s", suspend_candidate.session_id)
+                    continue
+                for state, applied, member in admissions:
+                    self._admit_step_task(runtime, state, applied, member)
+                if self._step_tasks:
+                    self._advance_step_wave(runtime)
+        finally:
+            self._abandon_step_tasks(runtime)
+
+    def _expire_idle_controls_locked(self, now: float) -> None:
+        for state in self._sessions.values():
+            with state.lock:
+                if state.controls and now - state.last_control_at >= state.control_idle_timeout:
+                    state.controls.clear()
+                    state.ready_since = None
+                    state.pipeline_session.lifecycle = ABotWorldSessionLifecycle.IDLE
+
+    def _admit_step_task(
+        self,
+        runtime: Any,
+        state: _ABotWorldLiveKitSession,
+        applied: dict[str, bool],
+        member: _PolicyBatchMember,
+    ) -> None:
+        selected_at = time.monotonic()
+        trace = self._new_dispatch_session_trace(state, applied, selected_at=selected_at, member=member)
+        try:
+            fidelity = ABotWorldFidelity.from_profile_name(member.fidelity) if member.fidelity else None
+            runtime.submit(
+                state.pipeline_session,
+                applied,
+                control_latent_frames=int(state.config["control_latent_frames"]),
+                fidelity=fidelity,
+            )
+        except Exception as exc:
+            completed_at = time.monotonic()
+            self._emit_dispatch_trace(
+                selected_at=selected_at,
+                selected_wall_time=time.time() - (time.monotonic() - selected_at),
+                model_started_at=None,
+                model_started_wall_time=None,
+                completed_at=completed_at,
+                completed_wall_time=time.time(),
+                session_traces=[trace],
+                control_latent_frames=int(state.config["control_latent_frames"]),
+                stage_metrics={},
+                outcome="error",
+                error=repr(exc),
+                event_type="latent_step_admission",
+                extra={"execution_granularity": "step"},
+            )
+            logger.exception("ABot step admission failed for session %s", state.session_id)
+            self._fail_step_sessions([state], exc)
+            return
+        previous = self._step_last_controls.get(state.session_id)
+        urgent = previous is not None and frozenset(applied) != previous
+        self._step_tasks[state.session_id] = _StepLaneTask(state, applied, member, trace, selected_at, urgent)
+
+    def _advance_step_wave(self, runtime: Any) -> None:
+        now = time.monotonic()
+        ordered = sorted(
+            self._step_tasks.values(),
+            key=lambda task: (not task.urgent, self._session_deadline(task.state, now), task.selected_at),
+        )
+        if not ordered:
+            return
+        preemptive = self.step_preempt_urgent and ordered[0].urgent
+        candidates = [task for task in ordered if task.urgent] if preemptive else ordered
+        requests = runtime._requests
+        available = [task for task in candidates if task.state.session_id in requests]
+        if not available:
+            return
+        head_key = runtime._compatible(requests[available[0].state.session_id])
+        wave: list[_StepLaneTask] = []
+        rows = 0
+        for task in available:
+            request = requests[task.state.session_id]
+            task_rows = int(request.full_shape[2])
+            if runtime._compatible(request) != head_key or rows + task_rows > runtime.max_batch_size:
+                continue
+            wave.append(task)
+            rows += task_rows
+        if not wave:
+            return
+        started = time.monotonic()
+        started_wall_time = time.time()
+        for task in wave:
+            if task.first_step_at is None:
+                task.first_step_at = started
+            task.steps += 1
+            task.last_wave_size = len(wave)
+        try:
+            completed = runtime.step([task.state.session_id for task in wave])
+        except Exception as exc:
+            completed_at = time.monotonic()
+            self._emit_dispatch_trace(
+                selected_at=started,
+                selected_wall_time=started_wall_time,
+                model_started_at=started,
+                model_started_wall_time=started_wall_time,
+                completed_at=completed_at,
+                completed_wall_time=time.time(),
+                session_traces=[dict(task.trace) for task in wave],
+                control_latent_frames=3,
+                stage_metrics={},
+                outcome="error",
+                error=repr(exc),
+                event_type="latent_step_dispatch",
+                extra={
+                    "execution_granularity": "step",
+                    "physical_rows": rows,
+                    "physical_batch_size": len(wave),
+                    "preemptive": bool(preemptive),
+                    "step_indices": [task.steps for task in wave],
+                },
+            )
+            logger.exception("ABot step wave failed: sessions=%s", [task.state.session_id for task in wave])
+            for task in wave:
+                self._step_tasks.pop(task.state.session_id, None)
+                runtime._requests.pop(task.state.session_id, None)
+                task.state.pipeline_session.step_task_active = False
+            self._fail_step_sessions([task.state for task in wave], exc)
+            return
+        completed_at = time.monotonic()
+        wave_seconds = max(0.0, completed_at - started)
+        for task in wave:
+            task.last_step_completed_at = completed_at
+            task.model_seconds += wave_seconds
+            task.physical_waves += 1
+            task.physical_rows += rows
+        self._step_waves += 1
+        self._step_preemptive_waves += int(preemptive)
+        self._step_rows += rows
+        self._emit_dispatch_trace(
+            selected_at=started,
+            selected_wall_time=started_wall_time,
+            model_started_at=started,
+            model_started_wall_time=started_wall_time,
+            completed_at=completed_at,
+            completed_wall_time=time.time(),
+            session_traces=[dict(task.trace) for task in wave],
+            control_latent_frames=3,
+            stage_metrics={},
+            outcome="ok",
+            event_type="latent_step_dispatch",
+            extra={
+                "execution_granularity": "step",
+                "physical_rows": rows,
+                "physical_batch_size": len(wave),
+                "preemptive": bool(preemptive),
+                "step_indices": [task.steps for task in wave],
+            },
+        )
+        for chunk in completed:
+            task = self._step_tasks.pop(chunk.session_id)
+            self._finish_step_task(task, chunk, completed_at)
+
+    def _finish_step_task(self, task: _StepLaneTask, chunk: ABotWorldCompletedChunk, completed_at: float) -> None:
+        state = task.state
+        frame_count = int(chunk.frames_per_session) if int(chunk.frames_per_session) > 0 else 4 * int(
+            state.config["control_latent_frames"]
+        )
+        first_step_at = task.first_step_at or task.selected_at
+        completion_latency_seconds = max(0.0, completed_at - first_step_at)
+        model_compute_seconds = max(0.0, task.model_seconds)
+        observed_compute_seconds = completion_latency_seconds
+        compatibility_key = self.batch_compatibility_provider.batch_compatibility_key(
+            state.session_id, fidelity=state.motivation_fidelity
+        )
+        with state.lock:
+            queue_wait = float(task.trace.get("queue_wait_seconds", 0.0))
+            state.total_queue_wait_seconds += queue_wait
+            state.total_compute_seconds += observed_compute_seconds
+            state.scheduled_chunks += 1
+            state.batch_items += task.last_wave_size
+            payload = {
+                "type": "chunk",
+                "index": state.next_chunk_index,
+                "fps": int(state.config["fps"]),
+                "timestamp": time.time(),
+                "controls": sorted(task.controls),
+                "scheduler": {
+                    "batch_size": task.last_wave_size,
+                    "fidelity": task.member.fidelity,
+                    "motivation_job_id": task.member.job_id,
+                    "motivation_kind": task.trace.get("motivation_kind"),
+                    "queue_wait_seconds": round(queue_wait, 6),
+                    "compute_seconds": round(model_compute_seconds, 6),
+                    "completion_latency_seconds": round(completion_latency_seconds, 6),
+                    "admission_to_output_seconds": round(max(0.0, completed_at - task.selected_at), 6),
+                    "physical_waves": task.physical_waves,
+                    "physical_rows": task.physical_rows,
+                    "execution_granularity": "step",
+                    "dit_steps": task.steps,
+                    "urgent": task.urgent,
+                },
+            }
+            self._commit_chunk_pacing_locked(
+                state,
+                frame_count=frame_count,
+                completed_at=completed_at,
+                observed_compute_seconds=observed_compute_seconds,
+            )
+            self._finish_dispatch_session_trace(task.trace, state, frame_count, compatibility_key=compatibility_key)
+        self._clear_executed_policy_job(state, task.member.job_id)
+        self._step_last_controls[state.session_id] = frozenset(task.controls)
+        with self._scheduler_condition:
+            with state.lock:
+                state.in_flight = False
+            self._scheduler_condition.notify_all()
+        self._emit_dispatch_trace(
+            selected_at=task.selected_at,
+            selected_wall_time=time.time() - (time.monotonic() - task.selected_at),
+            model_started_at=task.first_step_at,
+            model_started_wall_time=None,
+            completed_at=completed_at,
+            completed_wall_time=time.time(),
+            session_traces=[task.trace],
+            control_latent_frames=int(state.config["control_latent_frames"]),
+            stage_metrics={},
+            outcome="ok",
+            event_type="chunk_complete",
+            extra={
+                "execution_granularity": "step",
+                "physical_waves": task.physical_waves,
+                "physical_rows": task.physical_rows,
+                "model_compute_seconds": model_compute_seconds,
+                "completion_latency_seconds": completion_latency_seconds,
+            },
+        )
+        published = self.publish_latent_step_output(chunk, payload)
+        if not published:
+            with state.lock:
+                state.last_error = "ABot completed step chunk was not accepted by output queue"
+            self._emit_dispatch_trace(
+                selected_at=task.selected_at,
+                selected_wall_time=time.time() - (time.monotonic() - task.selected_at),
+                model_started_at=task.first_step_at,
+                model_started_wall_time=None,
+                completed_at=completed_at,
+                completed_wall_time=time.time(),
+                session_traces=[task.trace],
+                control_latent_frames=int(state.config["control_latent_frames"]),
+                stage_metrics={},
+                outcome="error",
+                error=state.last_error,
+                event_type="chunk_output_failure",
+                extra={"execution_granularity": "step"},
+            )
+
+    def _fail_step_sessions(self, states: Sequence[_ABotWorldLiveKitSession], exc: BaseException) -> None:
+        with self._scheduler_condition:
+            for state in states:
+                with state.lock:
+                    state.last_error = str(exc)
+                    state.active = False
+                    state.in_flight = False
+                    state.pipeline_session.lifecycle = ABotWorldSessionLifecycle.FAILED
+            self._scheduler_condition.notify_all()
+        for state in states:
+            self._put_output(state, {"type": "error", "error": str(exc), "timestamp": time.time()})
+
+    def _abandon_step_tasks(self, runtime: Any) -> None:
+        """Drop unfinished step tasks at shutdown so sessions can be released."""
+        with self._scheduler_condition:
+            for state, *_ in self._step_policy_backlog:
+                with state.lock:
+                    state.in_flight = False
+            self._step_policy_backlog.clear()
+            for session_id, task in tuple(self._step_tasks.items()):
+                runtime._requests.pop(session_id, None)
+                task.state.pipeline_session.step_task_active = False
+                with task.state.lock:
+                    task.state.in_flight = False
+            self._step_tasks.clear()
+            self._scheduler_condition.notify_all()
+
     def _scheduler_loop(self) -> None:
+        if self.execution_granularity == "step":
+            self._step_scheduler_loop()
+            return
         while True:
             suspend_candidate: _ABotWorldLiveKitSession | None = None
             with self._scheduler_condition:
@@ -2402,6 +2879,16 @@ class ABotWorldLiveKitService:
 
     def _batch_key_for_fidelity(self, state: _ABotWorldLiveKitSession, fidelity: str) -> tuple[object, ...]:
         session = state.pipeline_session
+        if self.execution_granularity == "step":
+            # The step lane regroups admitted chunks at every DiT boundary and
+            # its attention handles per-row windows, cursors and timesteps, so
+            # a policy lease only needs a common chunk shape.
+            return (
+                "step",
+                int(state.config["control_latent_frames"]),
+                session.next_latent_frame == 0,
+                tuple(session.first_frame_latent.shape),
+            )
         local_end = 0
         if session.self_cache:
             value = session.self_cache[0]["local_end_index"]
@@ -2513,7 +3000,16 @@ class ABotWorldLiveKitService:
                 frames = converted[pending.batch_index]
                 payload = dict(pending.payload)
                 payload["frames"] = frames
-                self._put_output(state, payload)
+                published = self._put_output(state, payload)
+                if not published:
+                    with state.lock:
+                        active = state.active
+                        state.last_error = "ABot output queue rejected a completed step chunk"
+                    if active:
+                        self._put_output(
+                            state,
+                            {"type": "error", "error": state.last_error, "timestamp": time.time()},
+                        )
             except Exception as exc:
                 logger.exception("ABot output postprocess failed for session %s", state.session_id)
                 with state.lock:
@@ -2522,6 +3018,52 @@ class ABotWorldLiveKitService:
                     state,
                     {"type": "error", "error": str(exc), "timestamp": time.time()},
                 )
+            finally:
+                with self._scheduler_condition:
+                    self._scheduler_condition.notify_all()
+
+    def _commit_chunk_pacing_locked(
+        self,
+        state: _ABotWorldLiveKitSession,
+        *,
+        frame_count: int,
+        completed_at: float,
+        observed_compute_seconds: float,
+    ) -> None:
+        """Advance the session's playout deadline and next pacing admission."""
+        chunk_duration_seconds = max(1, frame_count) / int(state.config["fps"])
+        previous_compute_seconds = state.last_compute_seconds
+        state.next_chunk_index += 1
+        state.next_playout_deadline = max(state.next_playout_deadline, completed_at) + chunk_duration_seconds
+        state.last_chunk_duration_seconds = chunk_duration_seconds
+        state.last_compute_seconds = observed_compute_seconds
+        if state.config["delivery_mode"] == "latest":
+            if state.scheduled_chunks <= 1:
+                # The first chunk is latency-critical; immediately allow one
+                # successor once the publisher has taken this chunk.
+                state.pacing_ready_at = completed_at
+            else:
+                # Start the next block early enough to meet the start of the
+                # sole prefetched block, but never run before this block ends.
+                predicted_compute_seconds = (
+                    max(observed_compute_seconds, previous_compute_seconds) * self.batch_compute_safety_factor
+                )
+                next_chunk_playout_start = state.next_playout_deadline - chunk_duration_seconds
+                state.pacing_ready_at = max(completed_at, next_chunk_playout_start - predicted_compute_seconds)
+        else:
+            state.pacing_ready_at = completed_at
+        state.ready_since = completed_at if state.controls else None
+
+    @staticmethod
+    def _clear_executed_policy_job(state: _ABotWorldLiveKitSession, executed_job_id: str | None) -> None:
+        with state.lock:
+            if executed_job_id is not None and state.motivation_one_shot and state.motivation_job_id == executed_job_id:
+                state.controls.clear()
+                state.ready_since = None
+                state.motivation_one_shot = False
+                state.motivation_job_id = None
+                state.motivation_kind = None
+                state.motivation_fidelity = None
 
     def _execute_batch(
         self,
@@ -2712,33 +3254,12 @@ class ABotWorldLiveKitService:
                             **self._last_stage_metrics,
                         },
                     }
-                    chunk_duration_seconds = max(1, frame_count) / int(state.config["fps"])
-                    previous_compute_seconds = state.last_compute_seconds
-                    state.next_chunk_index += 1
-                    state.next_playout_deadline = (
-                        max(state.next_playout_deadline, completed_at) + chunk_duration_seconds
+                    self._commit_chunk_pacing_locked(
+                        state,
+                        frame_count=frame_count,
+                        completed_at=completed_at,
+                        observed_compute_seconds=observed_compute_seconds,
                     )
-                    state.last_chunk_duration_seconds = chunk_duration_seconds
-                    state.last_compute_seconds = observed_compute_seconds
-                    if state.config["delivery_mode"] == "latest":
-                        if state.scheduled_chunks <= 1:
-                            # The first chunk is latency-critical; immediately allow one
-                            # successor once the publisher has taken this chunk.
-                            state.pacing_ready_at = completed_at
-                        else:
-                            # Start the next block early enough to meet the start of the
-                            # sole prefetched block, but never run before this block ends.
-                            predicted_compute_seconds = (
-                                max(observed_compute_seconds, previous_compute_seconds)
-                                * self.batch_compute_safety_factor
-                            )
-                            next_chunk_playout_start = state.next_playout_deadline - chunk_duration_seconds
-                            state.pacing_ready_at = max(
-                                completed_at, next_chunk_playout_start - predicted_compute_seconds
-                            )
-                    else:
-                        state.pacing_ready_at = completed_at
-                    state.ready_since = completed_at if state.controls else None
                     self._finish_dispatch_session_trace(
                         trace,
                         state,
@@ -2748,18 +3269,7 @@ class ABotWorldLiveKitService:
                 # A policy lease represents one model invocation. Clear the
                 # service-local held controls before exposing output to the
                 # bridge, so a next heartbeat cannot be accidentally erased.
-                with state.lock:
-                    if (
-                        executed_job_id is not None
-                        and state.motivation_one_shot
-                        and state.motivation_job_id == executed_job_id
-                    ):
-                        state.controls.clear()
-                        state.ready_since = None
-                        state.motivation_one_shot = False
-                        state.motivation_job_id = None
-                        state.motivation_kind = None
-                        state.motivation_fidelity = None
+                self._clear_executed_policy_job(state, executed_job_id)
                 if postprocess_future is None:
                     pending_outputs.append((state, payload))
                 else:

@@ -61,6 +61,10 @@ async def _client(
     first_frame_at: float | None = None
     displayed_frames = 0
     consumer_done = asyncio.Event()
+    # Pending intent changes: (sent_at, controls). The first received chunk
+    # generated with those controls answers the change.
+    pending_changes: list[tuple[float, frozenset[str]]] = []
+    action_to_chunk: list[float] = []
 
     async def consume() -> None:
         nonlocal first_chunk_at, first_frame_at, produced_chunks, produced_frames, displayed_frames
@@ -70,6 +74,13 @@ async def _client(
             received = time.monotonic()
             received_at.append(received)
             first_chunk_at = received if first_chunk_at is None else first_chunk_at
+            chunk_controls = frozenset(str(value).upper() for value in payload.get("controls", ()))
+            answered = [index for index, (_, wanted) in enumerate(pending_changes) if wanted == chunk_controls]
+            if answered:
+                last = answered[-1]
+                action_to_chunk.append(received - pending_changes[last][0])
+                # Older intents superseded by this one will never be answered.
+                del pending_changes[: last + 1]
             frames = payload.get("frames", [])
             produced_chunks += 1
             produced_frames += len(frames)
@@ -91,8 +102,13 @@ async def _client(
     consumer = asyncio.create_task(consume(), name=f"abot-consumer-{session_id}")
     deadline = started_at + args.duration_seconds
     controls = ["W"]
+    previous_controls: frozenset[str] | None = None
     try:
         while time.monotonic() < deadline:
+            current = frozenset(str(value).upper() for value in controls)
+            if previous_controls is not None and current != previous_controls:
+                pending_changes.append((time.monotonic(), current))
+            previous_controls = current
             service.push_chunk(session_id, {"type": "control_state", "controls": controls})
             await asyncio.sleep(rng.uniform(args.control_update_min_seconds, args.control_update_max_seconds))
             # Brief releases are common in real keyboard input and create an
@@ -124,6 +140,8 @@ async def _client(
         "compute_seconds": compute_times,
         "batch_sizes": batch_sizes,
         "chunk_interarrival_seconds": intervals,
+        "action_to_chunk_seconds": action_to_chunk,
+        "unanswered_changes": len(pending_changes),
         "service_metrics": metrics,
     }
 
@@ -144,6 +162,9 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         scheduler_mode=args.scheduler_mode,
         output_queue_size=args.output_queue_size,
         idle_suspension_seconds=args.idle_suspension_seconds,
+        execution_granularity=args.execution_granularity,
+        step_preempt_urgent=not args.no_step_preemption,
+        step_max_batch_size=args.step_max_batch_size,
     )
     dispatch_records: list[dict[str, Any]] = []
     if args.trace_output is not None:
@@ -162,6 +183,12 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
     computes = [value for result in results for value in result["compute_seconds"]]
     batches = [value for result in results for value in result["batch_sizes"]]
     interarrivals = [value for result in results for value in result["chunk_interarrival_seconds"]]
+    action_to_chunk = [value for result in results for value in result["action_to_chunk_seconds"]]
+    step_stats = {
+        "waves": service._step_waves,
+        "preemptive_waves": service._step_preemptive_waves,
+        "mean_rows_per_wave": service._step_rows / service._step_waves if service._step_waves else 0.0,
+    }
     first_chunks = [result["first_chunk_seconds"] for result in results if result["first_chunk_seconds"] is not None]
     total_frames = sum(result["received_frames"] for result in results)
     displayed_frames = sum(result["consumer_displayed_frames"] for result in results)
@@ -188,9 +215,16 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "delivery_mode": args.delivery_mode,
             "max_batch_size": args.max_batch_size,
             "batching_window_ms": args.batching_window_ms,
+            "execution_granularity": args.execution_granularity,
+            "step_preemption": not args.no_step_preemption,
+            "step_max_batch_size": args.step_max_batch_size,
         },
         "elapsed_seconds": elapsed,
         "received_frames": total_frames,
+        "producer_frames_per_second": total_frames / elapsed if elapsed > 0 else 0.0,
+        "action_to_chunk_seconds": _summary(action_to_chunk),
+        "unanswered_changes": sum(result["unanswered_changes"] for result in results),
+        "step_lane": step_stats,
         "consumer_displayed_frames": displayed_frames,
         "consumer_end_to_end_fps": _summary(consumer_fps),
         "consumer_first_frame_seconds": _summary(consumer_first_frames),
@@ -219,16 +253,19 @@ def _dispatch_summary(records: list[dict[str, Any]], *, warmup_seconds: float) -
     )
     if not ok:
         return {}
-    origin = float(ok[0][start_key])
-    steady = [record for record in ok if float(record[start_key]) - origin >= warmup_seconds]
+    physical = [record for record in ok if record.get("event_type") == "latent_step_dispatch"]
+    timeline = physical if physical else [record for record in ok if record.get("event_type") == "model_dispatch"]
+    origin = float(timeline[0][start_key])
+    steady = [record for record in timeline if float(record[start_key]) - origin >= warmup_seconds]
     if len(steady) < 2:
-        return {"dispatches": len(ok)}
+        return {"dispatches": len(timeline), "physical_waves": len(physical)}
     starts = [float(record[start_key]) for record in steady]
     ends = [float(record[end_key]) for record in steady]
     model = [end - start for start, end in zip(starts, ends)]
     gaps = [later - earlier for earlier, later in zip(ends, starts[1:])]
     window = ends[-1] - starts[0]
     items = sum(int(record.get("batch_size") or 0) for record in steady)
+    rows = sum(int(record.get("physical_rows") or 0) for record in steady)
     frames_per_item = [int(session.get("frames") or 0) for record in steady for session in record.get("sessions", ())]
     stages: dict[str, list[float]] = {}
     for record in steady:
@@ -237,6 +274,9 @@ def _dispatch_summary(records: list[dict[str, Any]], *, warmup_seconds: float) -
                 stages.setdefault(name, []).append(float(value))
     return {
         "dispatches": len(steady),
+        "physical_waves": len(steady) if physical else 0,
+        "logical_chunks": sum(1 for record in ok if record.get("event_type") == "chunk_complete"),
+        "physical_rows": rows,
         "window_seconds": window,
         "items": items,
         "frames": sum(frames_per_item),
@@ -292,6 +332,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--trace-output", type=Path, default=None, help="Optional JSONL of model dispatch records")
     parser.add_argument("--trace-warmup-seconds", type=float, default=10.0)
+    parser.add_argument("--execution-granularity", choices=("chunk", "step"), default="chunk")
+    parser.add_argument("--step-max-batch-size", type=int, default=None)
+    parser.add_argument("--no-step-preemption", action="store_true", help="Step mode batches all compatible tasks")
     args = parser.parse_args()
     if args.sessions < 1 or args.duration_seconds <= 0 or args.arrival_window_seconds < 0:
         parser.error("sessions and duration must be positive; arrival window must be non-negative")
@@ -305,6 +348,10 @@ def _parse_args() -> argparse.Namespace:
         or args.idle_max_seconds < args.idle_min_seconds
     ):
         parser.error("invalid idle burst configuration")
+    if args.execution_granularity == "step" and args.control_latent_frames != 3:
+        parser.error("--execution-granularity step requires --control-latent-frames 3")
+    if args.step_max_batch_size is not None and args.step_max_batch_size < 1:
+        parser.error("--step-max-batch-size must be positive")
     return args
 
 
