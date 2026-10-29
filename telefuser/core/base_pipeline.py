@@ -408,6 +408,10 @@ class BasePipeline(ABC):
             if self._video_copy_stream is None or self._video_copy_stream.device != normalized.device:
                 self._video_copy_stream = torch.cuda.Stream(device=normalized.device)
             copy_stream = self._video_copy_stream
+            # Order the copy after the normalization kernels explicitly rather
+            # than relying on legacy default-stream implicit synchronization,
+            # which does not hold with per-thread default streams.
+            copy_stream.wait_stream(torch.cuda.current_stream(normalized.device))
             with torch.cuda.stream(copy_stream):
                 normalized.record_stream(copy_stream)
                 host.copy_(normalized, non_blocking=True)

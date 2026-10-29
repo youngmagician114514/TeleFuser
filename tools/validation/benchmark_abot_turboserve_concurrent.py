@@ -145,6 +145,9 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         output_queue_size=args.output_queue_size,
         idle_suspension_seconds=args.idle_suspension_seconds,
     )
+    dispatch_records: list[dict[str, Any]] = []
+    if args.trace_output is not None:
+        service.set_dispatch_trace_callback(dispatch_records.append)
     try:
         service.start()
         service.configure_session_capacity(args.sessions)
@@ -168,6 +171,10 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         for result in results
         if result["consumer_first_frame_seconds"] is not None
     ]
+    dispatch_summary: dict[str, Any] = {}
+    if args.trace_output is not None:
+        args.trace_output.write_text("".join(json.dumps(record, sort_keys=True) + "\n" for record in dispatch_records))
+        dispatch_summary = _dispatch_summary(dispatch_records, warmup_seconds=args.trace_warmup_seconds)
     return {
         "scenario": {
             "kind": "interactive_continuous_service",
@@ -193,7 +200,52 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "chunk_interarrival_seconds": _summary(interarrivals),
         "observed_batch_sizes": dict(sorted(Counter(batches).items())),
         "mean_observed_batch_size": statistics.fmean(batches) if batches else 0.0,
+        "dispatch": dispatch_summary,
         "sessions_detail": results,
+    }
+
+
+def _dispatch_summary(records: list[dict[str, Any]], *, warmup_seconds: float) -> dict[str, Any]:
+    """Summarize the scheduler-thread model timeline after a warmup window.
+
+    ``host_gap`` is the time between one dispatch's host completion and the
+    next dispatch's model start: work the single scheduler thread does while
+    no model call is outstanding (bookkeeping, selection, input prepare).
+    """
+    start_key, end_key = "model_started_monotonic_seconds", "model_completed_monotonic_seconds"
+    ok = sorted(
+        (record for record in records if record.get("outcome") == "ok" and record.get(start_key) is not None),
+        key=lambda record: float(record[start_key]),
+    )
+    if not ok:
+        return {}
+    origin = float(ok[0][start_key])
+    steady = [record for record in ok if float(record[start_key]) - origin >= warmup_seconds]
+    if len(steady) < 2:
+        return {"dispatches": len(ok)}
+    starts = [float(record[start_key]) for record in steady]
+    ends = [float(record[end_key]) for record in steady]
+    model = [end - start for start, end in zip(starts, ends)]
+    gaps = [later - earlier for earlier, later in zip(ends, starts[1:])]
+    window = ends[-1] - starts[0]
+    items = sum(int(record.get("batch_size") or 0) for record in steady)
+    frames_per_item = [int(session.get("frames") or 0) for record in steady for session in record.get("sessions", ())]
+    stages: dict[str, list[float]] = {}
+    for record in steady:
+        for name, value in (record.get("stages_seconds") or {}).items():
+            if isinstance(value, (int, float)):
+                stages.setdefault(name, []).append(float(value))
+    return {
+        "dispatches": len(steady),
+        "window_seconds": window,
+        "items": items,
+        "frames": sum(frames_per_item),
+        "producer_frames_per_second": sum(frames_per_item) / window if window > 0 else 0.0,
+        "mean_batch_size": items / len(steady),
+        "model_call_seconds": _summary(model),
+        "host_gap_seconds": _summary(gaps),
+        "model_busy_fraction": sum(model) / window if window > 0 else 0.0,
+        "stages_seconds_mean": {name: statistics.fmean(values) for name, values in stages.items()},
     }
 
 
@@ -238,6 +290,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--close-timeout-seconds", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--trace-output", type=Path, default=None, help="Optional JSONL of model dispatch records")
+    parser.add_argument("--trace-warmup-seconds", type=float, default=10.0)
     args = parser.parse_args()
     if args.sessions < 1 or args.duration_seconds <= 0 or args.arrival_window_seconds < 0:
         parser.error("sessions and duration must be positive; arrival window must be non-negative")
