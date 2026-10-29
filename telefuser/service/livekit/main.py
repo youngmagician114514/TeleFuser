@@ -158,6 +158,7 @@ def run_stream_server(
                 fast_workers_min=config.motivation_fast_workers_min,
                 fast_workers_max=config.motivation_fast_workers_max,
                 worker_role_cooldown_seconds=config.motivation_worker_role_cooldown_seconds,
+                collapse_stale_actions_on_change=config.motivation_collapse_stale_actions,
             ),
             # Charge the complete route-ready critical path. Residual layer
             # copy and source cleanup overlap target compute and are excluded.

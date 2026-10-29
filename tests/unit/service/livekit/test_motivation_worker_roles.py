@@ -139,6 +139,56 @@ def test_departed_session_releases_its_demand_history() -> None:
     assert "a" not in scheduler._release_history
 
 
+def _queued_session(scheduler: MotivationScheduler) -> None:
+    """One session with an in-flight W job and a full queue of four W heartbeats."""
+    scheduler.register_session("s", owner_gpu="gpu-0", now=0.0)
+    scheduler.submit_action("s", ["W"], now=0.0)
+    scheduler.reserve(scheduler.find_best_local("gpu-0", now=0.0), now=0.0)
+    for index in range(4):
+        scheduler.submit_action("s", ["W"], now=0.1 * (index + 1))
+
+
+def test_intent_change_replaces_stale_queued_actions() -> None:
+    scheduler = _scheduler(worker_roles_enabled=False, pending_action_slots=4, collapse_stale_actions_on_change=True)
+    _queued_session(scheduler)
+    state = scheduler.session("s")
+    assert state.pending_action_count == 4
+    in_flight = state.in_flight
+    job, _ = scheduler.submit_action("s", ["D"], now=0.5)
+    assert job is not None and job.state_changed and job.controls == ("D",)
+    assert state.pending_action == job and not state.pending_action_queue
+    assert state.in_flight == in_flight  # running work is never cancelled
+    lifecycle = scheduler.diagnostics_snapshot()["action_lifecycle"]
+    assert lifecycle["collapsed_on_change"] == 4
+    assert lifecycle["superseded_before_dispatch"] == 4
+    assert lifecycle["dropped_pending_capacity"] == 0
+    # A repeated heartbeat of the new intent queues normally behind it.
+    scheduler.submit_action("s", ["D"], now=0.6)
+    assert state.pending_action_count == 2
+
+
+def test_without_collapse_new_intent_waits_behind_or_is_dropped() -> None:
+    scheduler = _scheduler(worker_roles_enabled=False, pending_action_slots=4)
+    _queued_session(scheduler)
+    job, _ = scheduler.submit_action("s", ["D"], now=0.5)
+    state = scheduler.session("s")
+    # Four slots are full, so the new intent is a capacity drop.
+    assert job is None
+    assert [queued.controls for queued in (state.pending_action, *state.pending_action_queue)] == [("W",)] * 4
+
+
+def test_stale_candidate_is_rejected_after_collapse() -> None:
+    scheduler = _scheduler(worker_roles_enabled=False, pending_action_slots=4, collapse_stale_actions_on_change=True)
+    scheduler.register_session("s", owner_gpu="gpu-0", now=0.0)
+    scheduler.submit_action("s", ["W"], now=0.0)
+    stale = scheduler.find_best_local("gpu-0", now=0.0)
+    scheduler.submit_action("s", ["W"], now=0.1)
+    scheduler.submit_action("s", ["D"], now=0.2)
+    assert not scheduler.validate(stale, now=0.2)
+    fresh = scheduler.find_best_local("gpu-0", now=0.2)
+    assert fresh.job_ids == (scheduler.session("s").pending_action.job_id,)
+
+
 def test_roles_disabled_keeps_every_worker_batch() -> None:
     scheduler = _scheduler(worker_roles_enabled=False)
     assert scheduler.refresh_worker_roles(now=0.0) == ()

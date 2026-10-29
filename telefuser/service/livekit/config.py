@@ -198,6 +198,13 @@ class LiveKitServeConfig(BaseSettings):
         le=64,
         description="Maximum fast-response workers; unset means half of the GPUs (at least one)",
     )
+    motivation_collapse_stale_actions: bool = Field(
+        default=False,
+        description=(
+            "When a released action changes a session's controls, drop that session's queued, "
+            "not-yet-dispatched actions so the new intent runs next; in-flight work is kept"
+        ),
+    )
     motivation_worker_role_cooldown_seconds: float = Field(
         default=5.0,
         ge=0,

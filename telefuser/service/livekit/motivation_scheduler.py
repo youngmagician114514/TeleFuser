@@ -524,6 +524,8 @@ class SessionSchedulingState:
     # updated by every raw input, including non-release state changes, so it
     # cannot tell whether a heartbeat job carries a new intent.
     last_released_controls: tuple[str, ...] = ()
+    # Number of stale pending actions removed by the latest submission.
+    collapsed_jobs: int = 0
 
     def __post_init__(self) -> None:
         if not self.session_id:
@@ -584,6 +586,7 @@ class SessionSchedulingState:
         now: float,
         release: bool,
         sequence: int = 0,
+        collapse_on_change: bool = False,
     ) -> bool:
         """Update controls and enqueue one ordered action job when released.
 
@@ -592,7 +595,13 @@ class SessionSchedulingState:
         from empty to non-empty. A one-slot state retains the historical
         latest-wins behavior; multi-slot states append in arrival order. An
         in-flight job never occupies a pending slot.
+
+        With ``collapse_on_change``, a released action whose controls differ
+        from the previous released action replaces every not-yet-dispatched
+        action of this session: the queued jobs show an intent the user has
+        already abandoned.  ``collapsed_jobs`` reports how many were removed.
         """
+        self.collapsed_jobs = 0
         self.advance_to(now)
         canonical = tuple(sorted({str(control) for control in controls if str(control)}))
         self.latest_controls = canonical
@@ -628,6 +637,12 @@ class SessionSchedulingState:
             self.pending_action = job
             self.state_version = next_version
             return True
+        if collapse_on_change and state_changed:
+            self.collapsed_jobs = self.pending_action_count
+            self.pending_action_queue.clear()
+            self.pending_action = job
+            self.state_version = next_version
+            return False
         if len(self.pending_action_queue) >= self.pending_action_slots - 1:
             if self.pending_action_slots == 1:
                 # Preserve the historical single-slot/latest-wins behavior
@@ -1042,6 +1057,10 @@ class MotivationSchedulerConfig:
     fast_worker_utilization: float = 0.8
     fast_worker_max_backlog: int = 1
     fast_worker_idle_jobs: bool = True
+    # When a released action changes the session's controls, drop that
+    # session's not-yet-dispatched actions so the new intent is served next.
+    # In-flight work is never cancelled.  Motivation only, opt-in.
+    collapse_stale_actions_on_change: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_capabilities, ModelServingCapabilities):
@@ -1146,7 +1165,7 @@ class MotivationSchedulerConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("worker_roles_enabled", "fast_worker_idle_jobs"):
+        for name in ("worker_roles_enabled", "fast_worker_idle_jobs", "collapse_stale_actions_on_change"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a bool")
         for name in ("fast_workers_min", "fast_worker_max_backlog"):
@@ -1331,6 +1350,7 @@ class MotivationScheduler:
         self._action_jobs_dropped_capacity = 0
         self._action_jobs_completed = 0
         self._action_jobs_dropped_on_departure = 0
+        self._action_jobs_collapsed_on_change = 0
         # Paper re-homing limits are control-tick limits, not global lifetime
         # limits.  Counts are recorded when a migration actually starts; a
         # fresh policy search can therefore admit at most two sends per source
@@ -1623,7 +1643,11 @@ class MotivationScheduler:
                 now=observed_at,
                 release=release,
                 sequence=self._job_sequence,
+                collapse_on_change=(
+                    self.config.collapse_stale_actions_on_change and self.policy_name == "motivation"
+                ),
             )
+            collapsed = state.collapsed_jobs
             if state.pending_action is not before:
                 job = state.pending_action
             else:
@@ -1644,6 +1668,12 @@ class MotivationScheduler:
                 self._action_jobs_released += 1
                 if job is None:
                     self._action_jobs_dropped_capacity += 1
+                elif collapsed:
+                    # Latest-intent supersession of queued, never-dispatched
+                    # work; counted with the paper's superseded total.
+                    self._action_jobs_superseded_pending += collapsed
+                    self._action_jobs_collapsed_on_change += collapsed
+                    self._epoch += 1
                 elif before is not None and self.config.pending_action_slots == 1:
                     self._action_jobs_superseded_pending += 1
                 # Replacement changes the session version, so a candidate that
@@ -3779,6 +3809,11 @@ class MotivationScheduler:
                 "effective": effective,
                 "completed": self._action_jobs_completed,
                 "dropped_on_departure": self._action_jobs_dropped_on_departure,
+                **(
+                    {"collapsed_on_change": self._action_jobs_collapsed_on_change}
+                    if self.config.collapse_stale_actions_on_change
+                    else {}
+                ),
                 "definition": (
                     "effective = released - superseded_before_dispatch; a newer action never "
                     "supersedes an action that is already in flight"

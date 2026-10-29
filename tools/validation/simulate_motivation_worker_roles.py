@@ -49,6 +49,13 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "roles_dynamic": {"worker_roles_enabled": True},
     "roles_min1": {"worker_roles_enabled": True, "fast_workers_min": 1, "fast_workers_max": 1},
     "roles_min2": {"worker_roles_enabled": True, "fast_workers_min": 2, "fast_workers_max": 2},
+    "collapse": {"collapse_stale_actions_on_change": True},
+    "collapse_min1": {
+        "collapse_stale_actions_on_change": True,
+        "worker_roles_enabled": True,
+        "fast_workers_min": 1,
+        "fast_workers_max": 1,
+    },
 }
 
 
