@@ -468,6 +468,11 @@ class ActionJob:
     created_at: float
     state_version: int
     sequence: int = 0
+    # True when the released controls differ from the previous released
+    # action of the same session.  Such a job is the first chunk that can
+    # show the user's new intent, so it is the latency-critical work served
+    # by fast-response workers.
+    state_changed: bool = False
 
 
 @dataclass
@@ -515,6 +520,10 @@ class SessionSchedulingState:
     state_version: int = 0
     migration_target_gpu: str | None = None
     migration_ready_at: float = 0.0
+    # Controls of the most recently released action.  ``latest_controls`` is
+    # updated by every raw input, including non-release state changes, so it
+    # cannot tell whether a heartbeat job carries a new intent.
+    last_released_controls: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.session_id:
@@ -602,6 +611,8 @@ class SessionSchedulingState:
         # monotonic fallback. The session's current state_version remains the
         # head version until a queued job becomes runnable.
         next_version = max(self.state_version + 1, int(sequence) if sequence > 0 else 0)
+        state_changed = canonical != self.last_released_controls
+        self.last_released_controls = canonical
         job = ActionJob(
             job_id=job_id,
             session_id=self.session_id,
@@ -610,6 +621,7 @@ class SessionSchedulingState:
             created_at=now,
             state_version=next_version,
             sequence=sequence,
+            state_changed=state_changed,
         )
         had_pending = self.pending_action is not None
         if self.pending_action is None:
@@ -1013,6 +1025,23 @@ class MotivationSchedulerConfig:
     # it as a separate control so online timing can be tuned without changing
     # quality smoothing semantics.
     profile_timing_ema: float = 0.2
+    # Fast-response / batch worker roles (Motivation only, opt-in).  A fast
+    # worker executes B1 only, never waits to coalesce a batch, and serves
+    # state-changing actions first.  Roles are scheduling labels on a GPU, so
+    # changing a role never moves model state.  A fast worker returns to the
+    # batch role when its resident demand exceeds the measured B1 service
+    # rate or a backlog builds, and a batch worker becomes fast again once B1
+    # can sustain its demand.  ``fast_workers_min`` keeps a dedicated fast
+    # lane even under overload by moving the role to the least-loaded GPU.
+    worker_roles_enabled: bool = False
+    fast_workers_min: int = 0
+    # ``None`` means half of the registered GPUs, rounded down, but at least 1.
+    fast_workers_max: int | None = None
+    worker_role_window_seconds: float = 5.0
+    worker_role_cooldown_seconds: float = 5.0
+    fast_worker_utilization: float = 0.8
+    fast_worker_max_backlog: int = 1
+    fast_worker_idle_jobs: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_capabilities, ModelServingCapabilities):
@@ -1117,6 +1146,27 @@ class MotivationSchedulerConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        for name in ("worker_roles_enabled", "fast_worker_idle_jobs"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
+        for name in ("fast_workers_min", "fast_worker_max_backlog"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if self.fast_workers_max is not None and (
+            not isinstance(self.fast_workers_max, int)
+            or isinstance(self.fast_workers_max, bool)
+            or self.fast_workers_max < self.fast_workers_min
+        ):
+            raise ValueError("fast_workers_max must be an integer >= fast_workers_min or None")
+        for name in ("worker_role_window_seconds", "worker_role_cooldown_seconds"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.worker_role_window_seconds <= 0:
+            raise ValueError("worker_role_window_seconds must be positive")
+        if not math.isfinite(float(self.fast_worker_utilization)) or not 0 < self.fast_worker_utilization <= 1:
+            raise ValueError("fast_worker_utilization must be in (0, 1]")
 
 
 @dataclass(frozen=True)
@@ -1292,6 +1342,14 @@ class MotivationScheduler:
         # search does not repeat dominance checks.  Callers that replace a
         # profile provider can explicitly invalidate this cache.
         self._profile_frontier_cache: dict[tuple[str, int], tuple[MotivationProfile, ...]] = {}
+        # Fast/batch worker roles.  Every GPU starts as a batch worker; the
+        # role controller only relabels GPUs and never moves session state.
+        self._worker_roles: dict[str, str] = {}
+        self._worker_role_changed_at: dict[str, float] = {}
+        self._worker_role_transitions: dict[str, int] = {"to_fast": 0, "to_batch": 0}
+        # Released action timestamps per live session, bounded by the role
+        # window.  Departed sessions are removed immediately.
+        self._release_history: dict[str, deque[float]] = {}
         self._epoch = 0
         self._now = 0.0
         self._lock = threading.RLock()
@@ -1413,6 +1471,7 @@ class MotivationScheduler:
                 version=version,
                 reserved_memory_gb=state.reserved_memory_gb,
             )
+            self._worker_roles.setdefault(state.gpu_id, "batch")
             self._epoch += 1
 
     def _coerce_time_locked(self, observed_at: float) -> float:
@@ -1572,6 +1631,15 @@ class MotivationScheduler:
                     (queued for queued in state.pending_action_queue if queued.job_id == job_id),
                     None,
                 )
+            if release and state.latest_controls and not state.departed:
+                # Demand is the released-job arrival rate, including jobs a
+                # full pending queue later drops: those are real requests the
+                # worker could not absorb.
+                history = self._release_history.setdefault(session_id, deque())
+                history.append(observed_at)
+                horizon = observed_at - self.config.worker_role_window_seconds
+                while history and history[0] < horizon:
+                    history.popleft()
             if release:
                 self._action_jobs_released += 1
                 if job is None:
@@ -1641,6 +1709,7 @@ class MotivationScheduler:
             state = self._sessions[session_id]
             self._action_jobs_dropped_on_departure += state.pending_action_count
             state.mark_departed(now=observed_at)
+            self._release_history.pop(session_id, None)
             self._epoch += 1
 
     def commit_migration(
@@ -2879,6 +2948,148 @@ class MotivationScheduler:
             policy_name="motivation-placement",
         )
 
+    def worker_role(self, gpu_id: str) -> str:
+        """Return ``"fast"`` or ``"batch"`` for one registered GPU."""
+        with self._lock:
+            if not self.config.worker_roles_enabled:
+                return "batch"
+            return self._worker_roles.get(gpu_id, "batch")
+
+    def worker_roles(self) -> dict[str, str]:
+        """Return a copy of the current GPU role labels."""
+        with self._lock:
+            if not self.config.worker_roles_enabled:
+                return {gpu_id: "batch" for gpu_id in self._gpus}
+            return {gpu_id: self._worker_roles.get(gpu_id, "batch") for gpu_id in self._gpus}
+
+    def _b1_service_seconds_locked(self, gpu_id: str) -> float | None:
+        """Return the B1 latency of the highest-quality measured point."""
+        rows = tuple(self.profile_provider.profiles_for(batch_size=1, gpu_id=gpu_id))
+        if not rows:
+            return None
+        return max(rows, key=lambda row: (row.quality, -row.latency_seconds)).latency_seconds
+
+    def worker_role_loads(self, *, now: float | None = None) -> dict[str, dict[str, float]]:
+        """Return per-GPU released-job demand, B1 capacity and pending backlog."""
+        observed_at = self._clock() if now is None else now
+        with self._lock:
+            observed_at = self._advance_to(observed_at)
+            return self._worker_role_loads_locked(observed_at)
+
+    def _worker_role_loads_locked(self, observed_at: float) -> dict[str, dict[str, float]]:
+        window = self.config.worker_role_window_seconds
+        horizon = observed_at - window
+        loads: dict[str, dict[str, float]] = {
+            gpu_id: {"demand_jobs_per_second": 0.0, "b1_capacity_jobs_per_second": 0.0, "backlog_jobs": 0.0}
+            for gpu_id in self._gpus
+        }
+        for state in self._sessions.values():
+            if state.departed or state.owner_gpu not in loads:
+                continue
+            history = self._release_history.get(state.session_id)
+            if history is not None:
+                while history and history[0] < horizon:
+                    history.popleft()
+                loads[state.owner_gpu]["demand_jobs_per_second"] += len(history) / window
+            loads[state.owner_gpu]["backlog_jobs"] += state.pending_action_count
+        for gpu_id, values in loads.items():
+            service_seconds = self._b1_service_seconds_locked(gpu_id)
+            if service_seconds is not None and service_seconds > 0:
+                values["b1_capacity_jobs_per_second"] = self.config.fast_worker_utilization / service_seconds
+        return loads
+
+    def refresh_worker_roles(self, *, now: float | None = None) -> tuple[tuple[str, str], ...]:
+        """Re-evaluate fast/batch labels and return ``(gpu_id, new_role)`` changes.
+
+        A fast worker is kept only while B1 can absorb its residents' demand
+        and no backlog builds; otherwise it returns to batching.  A batch
+        worker is promoted when B1 can sustain its demand.  Each GPU keeps a
+        role for at least ``worker_role_cooldown_seconds``.  When
+        ``fast_workers_min`` forces a fast lane, an overloaded fast role is
+        moved to the least-loaded batch GPU instead of being dropped.
+        """
+        if not self.config.worker_roles_enabled or self.policy_name != "motivation":
+            return ()
+        observed_at = self._clock() if now is None else now
+        with self._lock:
+            observed_at = self._advance_to(observed_at)
+            gpu_ids = sorted(gpu.gpu_id for gpu in self._gpus.values() if gpu.available)
+            if not gpu_ids:
+                return ()
+            loads = self._worker_role_loads_locked(observed_at)
+            cooldown = self.config.worker_role_cooldown_seconds
+            maximum = self.config.fast_workers_max
+            if maximum is None:
+                maximum = max(1, len(gpu_ids) // 2)
+            maximum = min(maximum, len(gpu_ids))
+            minimum = min(self.config.fast_workers_min, maximum)
+
+            def settled(gpu_id: str) -> bool:
+                changed_at = self._worker_role_changed_at.get(gpu_id)
+                return changed_at is None or observed_at - changed_at >= cooldown - EPSILON
+
+            def sustainable(gpu_id: str) -> bool:
+                values = loads[gpu_id]
+                return (
+                    values["b1_capacity_jobs_per_second"] > 0
+                    and values["demand_jobs_per_second"] <= values["b1_capacity_jobs_per_second"] + EPSILON
+                    and values["backlog_jobs"] <= self.config.fast_worker_max_backlog
+                )
+
+            def demand(gpu_id: str) -> tuple[float, float, str]:
+                values = loads[gpu_id]
+                return (values["demand_jobs_per_second"], values["backlog_jobs"], gpu_id)
+
+            changes: list[tuple[str, str]] = []
+
+            def set_role(gpu_id: str, role: str) -> None:
+                if self._worker_roles.get(gpu_id, "batch") == role:
+                    return
+                self._worker_roles[gpu_id] = role
+                self._worker_role_changed_at[gpu_id] = observed_at
+                self._worker_role_transitions["to_fast" if role == "fast" else "to_batch"] += 1
+                changes.append((gpu_id, role))
+
+            fast = [gpu_id for gpu_id in gpu_ids if self._worker_roles.get(gpu_id) == "fast"]
+            # Demote overloaded fast workers; at the minimum, swap the role to a
+            # strictly less loaded batch worker instead of dropping the lane.
+            for gpu_id in sorted(fast, key=demand, reverse=True):
+                if sustainable(gpu_id) or not settled(gpu_id):
+                    continue
+                current_fast = sum(1 for value in gpu_ids if self._worker_roles.get(value) == "fast")
+                if current_fast > minimum:
+                    set_role(gpu_id, "batch")
+                    continue
+                replacements = [
+                    value
+                    for value in gpu_ids
+                    if self._worker_roles.get(value, "batch") == "batch" and settled(value)
+                    and demand(value) < demand(gpu_id)
+                ]
+                if replacements:
+                    set_role(gpu_id, "batch")
+                    set_role(min(replacements, key=demand), "fast")
+            # Promote sustainable batch workers up to the maximum, then fill the
+            # forced minimum with the least-loaded remaining workers.
+            batch = sorted(
+                (value for value in gpu_ids if self._worker_roles.get(value, "batch") == "batch"), key=demand
+            )
+            for gpu_id in batch:
+                current_fast = sum(1 for value in gpu_ids if self._worker_roles.get(value) == "fast")
+                if current_fast >= maximum:
+                    break
+                if settled(gpu_id) and sustainable(gpu_id):
+                    set_role(gpu_id, "fast")
+            for gpu_id in batch:
+                current_fast = sum(1 for value in gpu_ids if self._worker_roles.get(value) == "fast")
+                if current_fast >= minimum:
+                    break
+                if self._worker_roles.get(gpu_id, "batch") == "batch" and settled(gpu_id):
+                    set_role(gpu_id, "fast")
+            if changes:
+                self._epoch += 1
+            return tuple(changes)
+
     def find_best_local(
         self,
         gpu_id: str,
@@ -2887,17 +3098,34 @@ class MotivationScheduler:
         include_wait: bool = False,
         exclude_session_ids: Iterable[str] = (),
     ) -> DispatchCandidate | None:
-        """Select the best Motivation compute candidate on one GPU only."""
+        """Select the best Motivation compute candidate on one GPU only.
+
+        On a fast worker the search is restricted to B1, and a ready
+        state-changing action is served before any continuation job.
+        """
         with self._lock:
             gpu = self._gpus.get(gpu_id)
             if gpu is None:
                 raise KeyError(f"unknown GPU {gpu_id!r}")
-            eligible = {
-                state.session_id
+            fast = self.config.worker_roles_enabled and self._worker_roles.get(gpu_id) == "fast"
+            residents = [
+                state
                 for state in self._sessions.values()
                 if not state.departed and state.owner_gpu == gpu_id and state.migration_target_gpu is None
-            }
-        eligible.difference_update(str(value) for value in exclude_session_ids)
+            ]
+            excluded = {str(value) for value in exclude_session_ids}
+            residents = [state for state in residents if state.session_id not in excluded]
+            if fast:
+                include_idle = self.config.include_idle_jobs and self.config.fast_worker_idle_jobs
+                ready = [
+                    (state, job)
+                    for state in residents
+                    if state.in_flight is None
+                    and (job := state.ready_job(include_idle=include_idle)) is not None
+                ]
+                urgent = [state for state, job in ready if job.kind == "action" and job.state_changed]
+                residents = urgent or [state for state, _ in ready]
+            eligible = {state.session_id for state in residents}
         if not eligible:
             return None
         return self._find_best_motivation(
@@ -2906,7 +3134,8 @@ class MotivationScheduler:
             include_wait=include_wait,
             allow_migrations=False,
             eligible_session_ids=eligible,
-            policy_name="motivation-local",
+            policy_name="motivation-fast" if fast else "motivation-local",
+            batch_size_limit=1 if fast else None,
         )
 
     def _find_best_motivation(
@@ -2921,6 +3150,7 @@ class MotivationScheduler:
         blocked_migration_session_ids: Iterable[str] = (),
         eligible_session_ids: Iterable[str] | None = None,
         policy_name: str = "motivation",
+        batch_size_limit: int | None = None,
     ) -> DispatchCandidate | None:
         """Enumerate and score all feasible candidates in a global snapshot.
 
@@ -2983,7 +3213,10 @@ class MotivationScheduler:
             for group_key in dict.fromkeys(ready_keys)
         )
         compatible_combinations: dict[int, tuple[tuple[int, ...], ...]] = {}
-        for size in range(1, min(self.config.max_batch_size, len(ready)) + 1):
+        size_limit = self.config.max_batch_size
+        if batch_size_limit is not None:
+            size_limit = max(1, min(size_limit, int(batch_size_limit)))
+        for size in range(1, min(size_limit, len(ready)) + 1):
             # Generate candidates inside each compatibility group.  The old
             # implementation materialized C(n, size) global combinations and
             # then discarded incompatible tuples, which became the dominant
@@ -3189,7 +3422,7 @@ class MotivationScheduler:
             return estimates
 
         if ready:
-            max_size = min(self.config.max_batch_size, len(ready))
+            max_size = min(size_limit, len(ready))
             for gpu in gpus:
                 if not gpu.available:
                     reject("gpu_unavailable")
@@ -3551,6 +3784,12 @@ class MotivationScheduler:
                     "supersedes an action that is already in flight"
                 ),
             }
+            if self.config.worker_roles_enabled:
+                snapshot["worker_roles"] = {
+                    "roles": {gpu_id: self._worker_roles.get(gpu_id, "batch") for gpu_id in self._gpus},
+                    "transitions": dict(self._worker_role_transitions),
+                    "loads": self._worker_role_loads_locked(self._now),
+                }
             if self.policy_name == "slackserve":
                 snapshot["slackserve_capabilities"] = {
                     "service_credit": True,

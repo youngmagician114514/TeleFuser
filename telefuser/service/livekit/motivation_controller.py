@@ -408,6 +408,11 @@ class MotivationRuntimeController:
                 allow_migrations=False,
             )
         observed_at = self._observed(now)
+        if self.scheduler.config.worker_roles_enabled:
+            # Role labels only change per-GPU search constraints.  Refresh them
+            # at every compute search, including the bridge's batch-gate probe,
+            # so a fast worker is never gated by a stale batch label.
+            self.scheduler.refresh_worker_roles(now=observed_at)
         pending_migrations, _ = self._migration_filters(now=observed_at)
         excluded = tuple({str(value) for value in exclude_session_ids}.union(pending_migrations))
         gpus = (

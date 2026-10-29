@@ -179,6 +179,30 @@ class LiveKitServeConfig(BaseSettings):
             "stage-two GPU-local dispatch remains event driven"
         ),
     )
+    motivation_worker_roles_enabled: bool = Field(
+        default=False,
+        description=(
+            "Split Motivation GPUs into fast-response (B1, no batching wait) and batch workers; "
+            "roles follow measured per-GPU demand and never move session state"
+        ),
+    )
+    motivation_fast_workers_min: int = Field(
+        default=0,
+        ge=0,
+        le=64,
+        description="Fast-response workers kept even under overload; the role moves to the least-loaded GPU",
+    )
+    motivation_fast_workers_max: int | None = Field(
+        default=None,
+        ge=0,
+        le=64,
+        description="Maximum fast-response workers; unset means half of the GPUs (at least one)",
+    )
+    motivation_worker_role_cooldown_seconds: float = Field(
+        default=5.0,
+        ge=0,
+        description="Minimum time a GPU keeps its fast/batch role before another transition",
+    )
     slackserve_include_idle_jobs: bool = Field(
         default=False,
         description=(

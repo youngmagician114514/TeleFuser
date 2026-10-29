@@ -154,6 +154,11 @@ class MultiSessionLiveKitWorker:
             self._session_worker_statuses.pop(record.session_id, None)
             self._publish_aggregate_worker_status()
 
+    def pipeline_session_id_for(self, session_id: str) -> str | None:
+        """Return the pipeline session created by one retained room runner."""
+        runner = self._sessions.get(session_id)
+        return None if runner is None else runner.pipeline_session_id
+
     def dispatch_controls(self, session_id: str, chunk: dict) -> None:
         """Inject one policy-selected control into a retained room session."""
         runner = self._sessions.get(session_id)

@@ -1071,6 +1071,11 @@ class MotivationExecutionBridge:
         if not self._candidate_is_singleton_action(candidate, search_at):
             self._cancel_batch_gate()
             return False
+        role = getattr(scheduler, "worker_role", None)
+        if callable(role) and candidate.gpu_id is not None and role(candidate.gpu_id) == "fast":
+            # Fast-response workers never wait for a batch partner.
+            self._cancel_batch_gate()
+            return False
         # A gate is only useful when this is the sole pending action. If an
         # independent action is already ready, dispatch immediately and let
         # the bounded drain fill the other free GPU(s); delaying it would make

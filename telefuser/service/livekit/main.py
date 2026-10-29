@@ -154,6 +154,10 @@ def run_stream_server(
                 turboserve_rebalance_iteration_limit=config.turboserve_rebalance_iteration_limit,
                 slackserve_capacity_per_worker=config.session_capacity_limit() or 12,
                 slackserve_include_idle_jobs=config.slackserve_include_idle_jobs,
+                worker_roles_enabled=config.motivation_worker_roles_enabled and normalized_policy == "motivation",
+                fast_workers_min=config.motivation_fast_workers_min,
+                fast_workers_max=config.motivation_fast_workers_max,
+                worker_role_cooldown_seconds=config.motivation_worker_role_cooldown_seconds,
             ),
             # Charge the complete route-ready critical path. Residual layer
             # copy and source cleanup overlap target compute and are excluded.

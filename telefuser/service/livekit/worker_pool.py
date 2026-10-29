@@ -18,6 +18,14 @@ _SESSION_STOP_GRACE_SECONDS = 8.0
 _SESSION_CANCEL_GRACE_SECONDS = 1.0
 
 
+def _session_pipeline_id(worker: Any, session_id: str) -> str | None:
+    """Resolve a session's pipeline id on single- or multi-session workers."""
+    lookup = getattr(worker, "pipeline_session_id_for", None)
+    if callable(lookup):
+        return lookup(session_id)
+    return getattr(worker, "pipeline_session_id", None)
+
+
 class WorkerPool(Protocol):
     """Worker-pool operations used by the API runtime."""
 
@@ -103,7 +111,7 @@ class InProcessLiveKitWorkerPool:
             if transport_worker_id is None:
                 raise RuntimeError(f"Session {session_id!r} is not assigned to an active worker")
             worker = self._workers[transport_worker_id]
-            pipeline_session_id = worker.pipeline_session_id
+            pipeline_session_id = _session_pipeline_id(worker, session_id)
             actual_worker_id = self.dispatch_owner(session_id)
             if pipeline_session_id is None or actual_worker_id is None:
                 raise RuntimeError(f"Session {session_id!r} has no active model route")
@@ -137,7 +145,7 @@ class InProcessLiveKitWorkerPool:
         if transport_worker_id is None:
             return None
         worker = self._workers[transport_worker_id]
-        pipeline_session_id = worker.pipeline_session_id
+        pipeline_session_id = _session_pipeline_id(worker, session_id)
         if pipeline_session_id is None:
             return None
         if self.router is None:
