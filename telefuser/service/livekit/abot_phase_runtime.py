@@ -451,10 +451,25 @@ class ABotPhaseWorker:
             # decided; report that instead of exporting stale state.
             request = dict(command["metadata"])
             sid = request["session_id"]
+            if sid not in self._metadata and any(
+                item.get("metadata", {}).get("session_id") == sid for item in self._waiting
+            ):
+                # The job command arrived in the same drain and is not yet
+                # admitted; admit it now so it can move at step 0.
+                self._activate()
             job = self._metadata.get(sid)
             task = self.runtime._requests.get(sid)
             if job is None or task is None or job.get("job_id") != request["job_id"] or task.refreshing:
-                self.emit("inflight_unavailable", session_id=sid, job_id=request["job_id"])
+                reason = (
+                    "waiting"
+                    if job is None and any(item.get("metadata", {}).get("session_id") == sid for item in self._waiting)
+                    else "refreshing"
+                    if task is not None and task.refreshing
+                    else "job_mismatch"
+                    if job is not None
+                    else "not_active"
+                )
+                self.emit("inflight_unavailable", session_id=sid, job_id=request["job_id"], reason=reason)
                 return True
             self._metadata.pop(sid)
             metadata = dict(

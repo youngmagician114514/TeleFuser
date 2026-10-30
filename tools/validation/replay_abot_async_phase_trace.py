@@ -65,6 +65,8 @@ class PhaseReplayCoordinator:
         self.refresh_queue = SharedPhaseQueue("refresh", partition.refresh_ranks)
         # Mid-denoise moves from fast lanes: sid -> (source, target, job_id, seconds).
         self.inflight_moves: dict[str, tuple[int, int, str, float]] = {}
+        # Jobs whose move was reverted once are not requested again.
+        self.inflight_blocked_jobs: set[str] = set()
         # Response-metric logs (abot_response_metrics definitions).
         self.response_logs: dict[str, Any] = {}
         self.last_controls: dict[str, tuple[str, ...]] = {}
@@ -250,12 +252,18 @@ class PhaseReplayCoordinator:
         from telefuser.service.livekit.phase_pool import plan_inflight_preemption
 
         def fits(sid: str, rank: int) -> bool:
+            # A stale copy of this session may still be leaving ``rank``; its
+            # state_evicted event would drop the reservation made for the move.
+            if (sid, rank) in self.evicting:
+                return False
             extra = max(0, self.reserved[sid] - self.state_reservations.get((sid, rank), 0))
             return self.loads[rank].reserved_bytes + extra <= self.loads[rank].kv_budget_bytes
 
-        for sid, source, target in plan_inflight_preemption(
-            self.denoise_queue, self.loads, moving=self.inflight_moves, fits=fits
-        ):
+        moving: dict[str, Any] = dict(self.inflight_moves)
+        moving.update(
+            {sid: None for sid, active in self.active.items() if active.get("job_id") in self.inflight_blocked_jobs}
+        )
+        for sid, source, target in plan_inflight_preemption(self.denoise_queue, self.loads, moving=moving, fits=fits):
             active = self.active.get(sid)
             if active is None or (sid, source) in self.evicting:
                 continue
@@ -272,9 +280,11 @@ class PhaseReplayCoordinator:
                 },
             )
 
-    def _revert_inflight_move(self, sid: str) -> None:
-        """The chunk left denoise on its fast lane before the export ran."""
-        source, target, _, seconds = self.inflight_moves.pop(sid)
+    def _revert_inflight_move(self, sid: str, reason: str = "left_denoise") -> None:
+        """The chunk could not move (it left denoise or was not admitted yet)."""
+        source, target, job_id, seconds = self.inflight_moves.pop(sid)
+        self.inflight_blocked_jobs.add(job_id)
+        self.counts[f"inflight_reverted_{reason}"] += 1
         if sid in self.denoise_queue.active and self.denoise_queue.active[sid][0] == target:
             self._shift_denoise_load(sid, target, source, seconds)
         self._evict_state(sid, target)
@@ -480,7 +490,7 @@ class PhaseReplayCoordinator:
             sid = record["session_id"]
             move = self.inflight_moves.get(sid)
             if move is not None and move[2] == record["job_id"]:
-                self._revert_inflight_move(sid)
+                self._revert_inflight_move(sid, record.get("reason", "unavailable"))
         elif event == "state_evicted":
             sid = record["session_id"]
             self.evicting.discard((sid, rank))
