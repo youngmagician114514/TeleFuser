@@ -197,6 +197,9 @@ class ABotPhaseWorker:
         # Fast-lane worker: while any urgent Job is active, each physical step
         # advances only urgent rows; ordinary rows pause at the step boundary.
         self.fast_lane = False
+        # Batch workers (and every worker without dedicated lanes) still lead
+        # each step with urgent rows and admit urgent Jobs first.
+        self.urgent_first = False
         self._decode_states: dict[str, Any] = {}
         self._decode_next: dict[str, int] = {}
         self._decode_waiting: dict[str, dict[int, tuple[dict, torch.Tensor]]] = {}
@@ -369,6 +372,7 @@ class ABotPhaseWorker:
             self.load.role = command["role"]
             self.pool_scheduling = command.get("pool_scheduling", False)
             self.fast_lane = bool(command.get("fast_lane", False))
+            self.urgent_first = bool(command.get("urgent_first", False))
         elif kind == "create":
             from PIL import Image
 
@@ -471,6 +475,11 @@ class ABotPhaseWorker:
                 )
                 self.emit("inflight_unavailable", session_id=sid, job_id=request["job_id"], reason=reason)
                 return True
+            remaining = len(task.timesteps) - task.step_index
+            if remaining < int(request.get("min_remaining_steps", 0)):
+                # Finishing here is cheaper than moving a nearly done chunk.
+                self.emit("inflight_unavailable", session_id=sid, job_id=request["job_id"], reason="near_done")
+                return True
             self._metadata.pop(sid)
             metadata = dict(
                 job,
@@ -498,7 +507,17 @@ class ABotPhaseWorker:
     @torch.inference_mode()
     def _activate(self) -> None:
         while self._waiting and len(self._metadata) < self.load.slots // 3:
-            command = self._waiting.popleft()
+            command = None
+            if self.urgent_first or self.fast_lane:
+                # Admit the oldest urgent Job ahead of ordinary ones; each
+                # session has at most one waiting Job, so order is causal.
+                for index, item in enumerate(self._waiting):
+                    if item["phase"] == "denoise" and item["metadata"].get("urgent"):
+                        command = item
+                        del self._waiting[index]
+                        break
+            if command is None:
+                command = self._waiting.popleft()
             metadata = command["metadata"]
             sid = metadata["session_id"]
             fidelity = ABotWorldFidelity.from_profile_name(metadata["fidelity"])
@@ -568,7 +587,13 @@ class ABotPhaseWorker:
                 # arrivals before enqueueing the next step on this stream.
                 compute_pending = any(start is not None for start, _, _ in self._pending_events)
                 selected = (
-                    select_phase_batch(self.runtime, self._metadata, self.load, urgent_only=self.fast_lane)
+                    select_phase_batch(
+                        self.runtime,
+                        self._metadata,
+                        self.load,
+                        urgent_only=self.fast_lane,
+                        urgent_first=self.urgent_first,
+                    )
                     if running and not compute_pending
                     else ()
                 )

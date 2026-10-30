@@ -123,6 +123,73 @@ def test_inflight_preemption_respects_batch_rows_and_memory():
     assert plan_inflight_preemption(queue, loads, moving={}, fits=lambda sid, rank: False) == []
 
 
+def test_emergent_priority_dispatches_urgent_fifo_to_least_urgent_rank_without_dedicated_lanes():
+    queue = SharedPhaseQueue("denoise", (1, 2), urgent_priority=True)
+    loads = {1: _Load(slots=6), 2: _Load(slots=6)}
+    queue.active["busy-urgent"] = (1, 3)
+    queue.urgent_active["busy-urgent"] = 1
+    queue.submit(_task("u1", urgent=True, ready_at=1.0))
+    queue.submit(_task("u2", urgent=True, ready_at=2.0))
+    queue.submit(_task("steady", urgent=False, ready_at=0.0))
+    placed = _dispatch(queue, loads)
+    # u1 goes to rank 2 (no urgent work yet); u2 then balances back to rank 1.
+    assert placed["u1"] == 2 and placed["u2"] == 1
+    # Ordinary work still uses any rank's remaining rows: no rank is reserved.
+    assert placed["steady"] == 2
+    assert queue.lane_counts["urgent_prioritized"] == 2
+
+
+def test_urgent_first_leads_with_urgent_rows_and_fills_with_ordinary():
+    runtime = SimpleNamespace(
+        _requests={name: _Task() for name in ("late", "early", "steady-a", "steady-b", "other-key")},
+        max_batch_size=9,
+    )
+    runtime._requests["other-key"] = _Task(key="refresh")
+    load = _Load()
+    metadata = {
+        "steady-a": {"deadline": 2.0},
+        "steady-b": {"deadline": 1.0},
+        "other-key": {"deadline": 0.0, "urgent": True, "ready_at": 9.0},
+        "late": {"deadline": 5.0, "urgent": True, "ready_at": 2.0},
+        "early": {"deadline": 5.0, "urgent": True, "ready_at": 1.0},
+    }
+    selected = select_phase_batch(runtime, metadata, load, urgent_first=True)
+    # Both compatible urgent Jobs FIFO, then the earliest-deadline ordinary fill.
+    assert selected == ("early", "late", "steady-b")
+    metadata.pop("late")
+    metadata.pop("early")
+    runtime._requests.pop("late")
+    runtime._requests.pop("early")
+    # The only urgent Job is incompatible with the others, so it leads alone.
+    assert select_phase_batch(runtime, metadata, load, urgent_first=True) == ("other-key",)
+
+
+def test_subset_trace_keeps_first_arrivals_and_all_their_events():
+    from tools.validation.subset_abot_trace import subset_trace
+
+    def life(sid, at, event):
+        return {"offset_seconds": at, "sequence": int(at * 10), "trace_session_id": sid, "event": event}
+
+    trace = {
+        "name": "toy",
+        "phases": [{"name": "p", "target_users": 3}],
+        "lifecycle_trace": {
+            "events": [life("c", 2.0, "session_arrival"), life("a", 0.0, "session_arrival")]
+            + [life("b", 1.0, "session_arrival"), life("a", 5.0, "session_departure")]
+        },
+        "control_trace": {
+            "events": [{"offset_seconds": t, "sequence": i, "trace_session_id": s, "controls": ["KeyW"]}
+                       for i, (s, t) in enumerate((("a", 0.5), ("c", 2.5), ("b", 1.5)))]
+        },
+    }
+    result = subset_trace(trace, 2)
+    assert result["subset"]["kept_sessions"] == ["a", "b"]
+    assert {event["trace_session_id"] for event in result["control_trace"]["events"]} == {"a", "b"}
+    assert len(result["lifecycle_trace"]["events"]) == 3 and result["phases"][0]["target_users"] == 2
+    with pytest.raises(ValueError):
+        subset_trace(trace, 4)
+
+
 def test_lane_helpers():
     assert select_fast_ranks((1, 2, 3), 1) == frozenset({3})
     assert select_fast_ranks((1, 2, 3), 0) == frozenset()

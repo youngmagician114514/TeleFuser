@@ -235,6 +235,7 @@ def select_phase_batch(
     load: PhaseWorkerLoad,
     *,
     urgent_only: bool = False,
+    urgent_first: bool = False,
 ) -> tuple[str, ...]:
     """Replan one physical step against a feasible serial clearing schedule.
 
@@ -242,10 +243,30 @@ def select_phase_batch(
     an entire Job. Different diffusion steps and W remain batch-compatible.
     With ``urgent_only`` (a fast-lane worker), urgent Jobs are planned alone
     whenever one is active; ordinary rows wait at the step boundary.
+    With ``urgent_first`` (a batch worker holding urgent work), every urgent
+    Job compatible with the oldest one advances, and ordinary rows fill the
+    remaining slots in deadline order, so priority never idles batch rows.
     """
     tasks = {sid: task for sid, task in runtime._requests.items() if sid in metadata}
     if not tasks:
         return ()
+    if urgent_first and not urgent_only:
+        urgent = {sid: task for sid, task in tasks.items() if metadata[sid].get("urgent")}
+        if urgent:
+            order = sorted(urgent, key=lambda sid: (metadata[sid].get("ready_at", 0.0), sid))
+            key = urgent[order[0]].latent_batch_key()
+            ordinary = sorted(
+                (sid for sid, task in tasks.items() if sid not in urgent and task.latent_batch_key() == key),
+                key=lambda sid: (metadata[sid]["deadline"], sid),
+            )
+            selected, rows = [], 0
+            for sid in [sid for sid in order if urgent[sid].latent_batch_key() == key] + ordinary:
+                task_rows = tasks[sid].full_shape[2]
+                if rows + task_rows > runtime.max_batch_size:
+                    continue
+                selected.append(sid)
+                rows += task_rows
+            return tuple(selected)
     if urgent_only:
         urgent = {sid: task for sid, task in tasks.items() if metadata[sid].get("urgent")}
         if urgent:

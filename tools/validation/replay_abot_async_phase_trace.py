@@ -44,6 +44,8 @@ class PhaseReplayCoordinator:
             ("urgent_spill_seconds", None),
             ("metric_warmup", 0.0),
             ("inflight_preemption", False),
+            ("inflight_min_remaining_steps", 2),
+            ("urgent_priority", False),
         ):
             if not hasattr(args, name):
                 setattr(args, name, default)
@@ -61,6 +63,7 @@ class PhaseReplayCoordinator:
             fast_ranks=self.fast_ranks,
             fast_rows=args.fast_rows,
             urgent_spill_seconds=args.urgent_spill_seconds,
+            urgent_priority=bool(args.urgent_priority),
         )
         self.refresh_queue = SharedPhaseQueue("refresh", partition.refresh_ranks)
         # Mid-denoise moves from fast lanes: sid -> (source, target, job_id, seconds).
@@ -276,7 +279,12 @@ class PhaseReplayCoordinator:
                 source,
                 {
                     "command": "export_inflight",
-                    "metadata": {"session_id": sid, "job_id": active["job_id"], "target_rank": target},
+                    "metadata": {
+                        "session_id": sid,
+                        "job_id": active["job_id"],
+                        "target_rank": target,
+                        "min_remaining_steps": self.args.inflight_min_remaining_steps,
+                    },
                 },
             )
 
@@ -632,6 +640,8 @@ class PhaseReplayCoordinator:
                 "fast_rows": self.args.fast_rows,
                 "urgent_spill_seconds": self.args.urgent_spill_seconds,
                 "inflight_preemption": bool(self.args.inflight_preemption),
+                "inflight_min_remaining_steps": self.args.inflight_min_remaining_steps,
+                "urgent_priority": bool(self.args.urgent_priority),
                 "lane_counts": dict(self.denoise_queue.lane_counts),
             },
             "profile_job_counts": dict(self.profile_counts),
@@ -817,9 +827,18 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
             role = "denoise" if worker_rank in partition.denoise_ranks else "refresh"
             loads[worker_rank].role = role
             fast = worker_rank in select_fast_ranks(partition.denoise_ranks, args.fast_ranks)
+            # Urgent work keeps priority on every non-fast denoise worker: on
+            # batch ranks after spilling, and everywhere in emergent mode.
+            urgent_first = role == "denoise" and not fast and (args.fast_ranks > 0 or args.urgent_priority)
             server.send(
                 worker_rank,
-                {"command": "configure", "role": role, "pool_scheduling": True, "fast_lane": fast},
+                {
+                    "command": "configure",
+                    "role": role,
+                    "pool_scheduling": True,
+                    "fast_lane": fast,
+                    "urgent_first": urgent_first,
+                },
             )
         print(f"Fast lanes: {sorted(select_fast_ranks(partition.denoise_ranks, args.fast_ranks))}", flush=True)
         PhaseReplayCoordinator(args, scenario, events, plan, server, loads, planner, partition).run()
@@ -867,9 +886,24 @@ def main() -> None:
         action="store_true",
         help="Move ordinary chunks off busy fast lanes mid-denoise (step granularity)",
     )
+    parser.add_argument(
+        "--inflight-min-remaining-steps",
+        type=int,
+        default=2,
+        help="Move a preempted chunk only if at least this many denoise steps remain",
+    )
+    parser.add_argument(
+        "--urgent-priority",
+        action="store_true",
+        help="Emergent lanes: no dedicated fast ranks; urgent Jobs dispatch FIFO first and lead every step",
+    )
     args = parser.parse_args()
     if args.fast_ranks < 0 or args.fast_rows < 3 or args.fast_rows % 3:
         parser.error("--fast-ranks must be >= 0 and --fast-rows a positive multiple of 3")
+    if args.urgent_priority and args.fast_ranks:
+        parser.error("--urgent-priority replaces dedicated --fast-ranks; use one of them")
+    if args.inflight_min_remaining_steps < 0:
+        parser.error("--inflight-min-remaining-steps must be non-negative")
     if args.latent_slots < 3 or args.pending_slots < 2 or args.collection_window <= 0:
         parser.error("Use >=3 latent slots, >=2 FIFO pending slots and a positive input window")
     if args.duration is not None and args.duration <= 0:

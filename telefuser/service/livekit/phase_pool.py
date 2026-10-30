@@ -61,6 +61,12 @@ class SharedPhaseQueue:
     fast_ranks: frozenset[int] = frozenset()
     fast_rows: int = 3
     urgent_spill_seconds: float | None = None
+    # Emergent lanes (no dedicated fast ranks): urgent tasks are dispatched
+    # FIFO first, each to the rank with the least urgent work already
+    # admitted. Workers lead every step with urgent rows and fill the rest
+    # with ordinary rows, so any rank acts as a fast lane exactly while it
+    # holds urgent work and as a batch rank otherwise.
+    urgent_priority: bool = False
     urgent_active: dict[str, int] = field(default_factory=dict)
     lane_counts: dict[str, int] = field(default_factory=dict)
 
@@ -96,19 +102,25 @@ class SharedPhaseQueue:
         state_cost: Callable[[PhasePoolTask, int], PhaseStateCost | None],
         reserve: Callable[[PhasePoolTask, int], None],
     ) -> list[PhasePoolDispatch]:
-        """Serve urgent tasks FIFO on fast ranks; spill an aged head to batch ranks."""
+        """Serve urgent tasks FIFO on fast ranks; spill an aged head to batch ranks.
+
+        Without fast ranks (``urgent_priority``) every rank is a candidate and
+        urgent rows are capped only by the rank's slots.
+        """
         result = []
+        emergent = not self.fast_ranks
+        candidates = sorted(self.ranks) if emergent else sorted(self.fast_ranks)
         for task in sorted(
             (item for item in self.pending.values() if item.urgent), key=lambda item: (item.ready_at, item.job_id)
         ):
             best = None
-            for rank in sorted(self.fast_ranks):
+            for rank in candidates:
                 load = loads[rank]
                 urgent_rows = sum(
                     self.active[sid][1] for sid, owner in self.urgent_active.items() if owner == rank
                 )
                 occupied = sum(rows for worker, rows in self.active.values() if worker == rank)
-                if urgent_rows + task.rows > self.fast_rows or occupied + task.rows > load.slots:
+                if occupied + task.rows > load.slots or (not emergent and urgent_rows + task.rows > self.fast_rows):
                     continue
                 copy = state_cost(task, rank)
                 if copy is None:
@@ -116,6 +128,8 @@ class SharedPhaseQueue:
                 order = (urgent_rows, copy.seconds, load.outstanding_seconds, rank)
                 if best is None or order < best[0]:
                     best = (order, rank)
+            if best is None and emergent:
+                break  # FIFO: wait for any rank to free rows
             if best is None:
                 aged = self.urgent_spill_seconds is not None and now - task.ready_at >= self.urgent_spill_seconds
                 if not aged:
@@ -136,7 +150,7 @@ class SharedPhaseQueue:
                     break
                 self._count("urgent_spilled_to_batch")
             else:
-                self._count("urgent_on_fast")
+                self._count("urgent_prioritized" if emergent else "urgent_on_fast")
             rank = best[1]
             load = loads[rank]
             seconds = task.steps * load.seconds(self.phase, task.window, task.rows)
@@ -155,7 +169,7 @@ class SharedPhaseQueue:
         reserve: Callable[[PhasePoolTask, int], None],
     ) -> list[PhasePoolDispatch]:
         result = []
-        lanes = bool(self.fast_ranks)
+        lanes = bool(self.fast_ranks) or self.urgent_priority
         if lanes:
             result.extend(self._dispatch_urgent(loads, now=now, state_cost=state_cost, reserve=reserve))
         while self.pending:

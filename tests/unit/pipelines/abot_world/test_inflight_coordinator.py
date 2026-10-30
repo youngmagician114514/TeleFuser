@@ -79,7 +79,12 @@ def test_preemption_moves_chunk_and_hands_ownership_to_batch_rank(tmp_path):
     _urgent_waiting(coordinator)
     coordinator._preempt_fast_lanes()
     [(rank, command)] = server.commands("export_inflight")
-    assert rank == 1 and command["metadata"] == {"session_id": "steady", "job_id": "job-steady", "target_rank": 0}
+    assert rank == 1 and command["metadata"] == {
+        "session_id": "steady",
+        "job_id": "job-steady",
+        "target_rank": 0,
+        "min_remaining_steps": 2,
+    }
     # Rows and predicted load move at once so the fast lane is free for the urgent head.
     assert coordinator.denoise_queue.active["steady"] == (0, 3)
     assert loads[1].queued_jobs == 0 and loads[0].queued_jobs == 1 and loads[0].outstanding_seconds == 0.4
@@ -129,6 +134,20 @@ def test_unavailable_export_reverts_once_and_blocks_retries(tmp_path):
     assert ("steady", 0) not in coordinator.state_reservations and coordinator.state_reservations["steady", 1] == 50
     coordinator._preempt_fast_lanes()
     assert len(server.commands("export_inflight")) == 1  # this job is not retried
+
+
+def test_near_done_export_is_reverted_without_retry(tmp_path):
+    coordinator, server, loads = _coordinator(tmp_path)
+    _running_on_fast(coordinator, loads)
+    _urgent_waiting(coordinator)
+    coordinator._preempt_fast_lanes()
+    coordinator._event(
+        {"event": "inflight_unavailable", "rank": 1, "session_id": "steady", "job_id": "job-steady", "reason": "near_done"}
+    )
+    assert coordinator.counts["inflight_reverted_near_done"] == 1
+    assert coordinator.denoise_queue.active["steady"] == (1, 3)
+    coordinator._preempt_fast_lanes()
+    assert len(server.commands("export_inflight")) == 1
 
 
 def test_chunk_finishing_before_export_completes_on_its_fast_lane(tmp_path):
