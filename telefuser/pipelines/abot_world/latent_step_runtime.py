@@ -640,6 +640,115 @@ class ABotWorldLatentStepRuntime:
         )
 
     @torch.inference_mode()
+    def export_inflight(self, session_id: str) -> dict[str, Any]:
+        """Snapshot an admitted chunk at a step boundary and stop advancing it here.
+
+        The payload carries everything the remaining steps read: each sibling
+        latent, the step cursor, sampler schedule, action context, the RNG
+        state after the steps already taken, and the paged KV table (history
+        plus this chunk's slots). The task leaves ``_requests`` immediately so
+        this actor never steps it again; its pages and sibling rows stay
+        allocated until :meth:`release_session` evicts them after transfer.
+        Single-GPU paged actors only.
+        """
+        if not self.local_execution or self.exchange.world_size != 1 or self.refresh_ranks:
+            raise RuntimeError("In-flight export requires a single-GPU paged latent-step actor")
+        task = self._requests.get(session_id)
+        if task is None:
+            raise RuntimeError(f"Session {session_id!r} has no in-flight latent-step task")
+        session = self._sessions[session_id]
+        paged = self._paged_states[session_id]
+        latents = torch.cat(
+            [self._local[session_id, index].latent for index in range(task.full_shape[2])], dim=2
+        ).clone()
+        sigmas = tuple(task.sampling_sigmas)
+        payload = dict(
+            first_frame=session.first_frame_latent,
+            prompt=session.prompt_emb,
+            generator_state=task.generator.get_state().numpy().tobytes().hex(),
+            next_latent_frame=session.next_latent_frame,
+            cursor=tuple(self._cursors[session_id]),
+            capacity_tokens=session.self_cache[0]["k"].shape[1],
+            cross_capacity_tokens=session.cross_cache[0]["k"].shape[1],
+            inflight=dict(
+                latents=latents,
+                action=task.action.clone(),
+                timesteps=task.timesteps.clone(),
+                # Host scalars keep the native sampler promotion bit-exact.
+                sampling_sigmas=[float(sigma) for sigma in sigmas],
+                sigma_dtype=str(sigmas[0].dtype).removeprefix("torch.") if sigmas else "float32",
+                step_index=task.step_index,
+                full_shape=list(task.full_shape),
+                current_start=task.current_start,
+                frame_tokens=task.frame_tokens,
+                global_end=task.global_end,
+                local_end=task.local_end,
+                window=list(task.window),
+                relative_rope=task.relative_rope,
+                retained_capacity_tokens=self._retained_capacities[session_id],
+            ),
+            **paged.export(),
+        )
+        del self._requests[session_id]
+        session.step_task_active = False
+        return payload
+
+    @torch.inference_mode()
+    def import_inflight(
+        self, session_id: str, payload: Mapping[str, Any], *, seed: int, adopt_pages: bool = False
+    ) -> Any:
+        """Resume a chunk exported by :meth:`export_inflight` at the same step.
+
+        Mirrors :meth:`submit` bookkeeping without drawing noise or trimming
+        history, so the remaining steps are identical to an uninterrupted run.
+        """
+        from .step_batching import ABotWorldStepTask
+
+        if not self.local_execution or self.exchange.world_size != 1 or self.refresh_ranks:
+            raise RuntimeError("In-flight import requires a single-GPU paged latent-step actor")
+        state = payload["inflight"]
+        session = self.import_canonical_state(session_id, payload, seed=seed, adopt_pages=adopt_pages)
+        latents = state["latents"].clone()
+        frames = int(state["full_shape"][2])
+        current_start = int(state["current_start"])
+        sigma_dtype = getattr(torch, state["sigma_dtype"])
+        task = ABotWorldStepTask(
+            session_id,
+            latents,
+            session.prompt_emb,
+            state["action"].clone(),
+            session.first_frame_latent if current_start == 0 else None,
+            session.self_cache,
+            session.cross_cache,
+            session.generator,
+            session.scheduler,
+            state["timesteps"].clone(),
+            tuple(int(value) for value in state["full_shape"]),
+            current_start,
+            int(state["frame_tokens"]),
+            int(state["global_end"]),
+            int(state["local_end"]),
+            tuple(int(value) for value in state["window"]),
+            bool(state["relative_rope"]),
+            False,
+            step_index=int(state["step_index"]),
+        )
+        task.sampling_sigmas = tuple(torch.tensor(value, dtype=sigma_dtype) for value in state["sampling_sigmas"])
+        capacity = int(state["retained_capacity_tokens"])
+        self._cursors[session_id] = task.global_end, task.local_end
+        self._retain(session, capacity_tokens=capacity, valid_tokens=task.local_end)
+        self._retained_capacities[session_id] = capacity
+        for index in range(frames):
+            local = self._local[session_id, index]
+            local.latent = latents[:, :, index : index + 1].clone()
+            local.valid_tokens = task.local_end
+            local.capacity_tokens = capacity
+        self._requests[session_id] = task
+        session.step_task_active = True
+        self.pipeline._release_cuda_graph(session_id)
+        return session
+
+    @torch.inference_mode()
     def ensure_local_capacity(self, session_id: str, fidelity: ABotWorldFidelity) -> None:
         """Grow a parked canonical row only when its next quality requires it."""
         if self.exchange.world_size != 1 or session_id in self._owners:

@@ -251,7 +251,7 @@ class ABotPhaseWorker:
                 # Allocate on the consumer stream. A fresh allocation on the
                 # default stream may reuse a block whose earlier model kernels
                 # still read it; NCCL must not overwrite it from another stream.
-                paged_state = command["phase"] == "state" and any(
+                paged_state = command["phase"] in {"state", "inflight"} and any(
                     entry["path"][0] == "paged_self" for entry in command["manifest"]
                 )
                 with torch.cuda.stream(lane.stream_for(peer)):
@@ -317,7 +317,13 @@ class ABotPhaseWorker:
             phase=phase,
             source=self.rank,
             destination=metadata[
-                {"latent": "refresh_rank", "kv": "denoise_rank", "decode": "decode_rank", "state": "target_rank"}[phase]
+                {
+                    "latent": "refresh_rank",
+                    "kv": "denoise_rank",
+                    "decode": "decode_rank",
+                    "state": "target_rank",
+                    "inflight": "target_rank",
+                }[phase]
             ],
             skeleton=skeleton,
             manifest=manifest,
@@ -389,6 +395,25 @@ class ABotPhaseWorker:
                     session_id, payload, seed=metadata["seed"], adopt_pages=True
                 )
                 self._sessions[session_id] = session
+            elif command["phase"] == "inflight":
+                # Resume a mid-denoise chunk preempted from a fast lane. Its
+                # clean KV must return to this actor, the new denoise owner.
+                session = self.runtime.import_inflight(session_id, payload, seed=metadata["seed"], adopt_pages=True)
+                self._sessions[session_id] = session
+                job = dict(metadata)
+                job.pop("target_rank", None)
+                job.pop("state_kind", None)
+                job["denoise_rank"] = self.rank
+                job["deadline"] = time.monotonic() + job.pop("remaining_slack_seconds")
+                self._metadata[session_id] = job
+                # Emit before this task can step again, so ownership reaches the
+                # coordinator ahead of any later handoff for the same chunk.
+                self.emit(
+                    "inflight_ready",
+                    session_id=session_id,
+                    job_id=metadata["job_id"],
+                    step_index=metadata.get("step_index"),
+                )
             elif command["phase"] == "decode":
                 self._queue_decode(metadata, payload["latents"])
             elif command["phase"] == "latent":
@@ -415,10 +440,32 @@ class ABotPhaseWorker:
                 completion["state_ready"] = dict(
                     session_id=session_id, job_id=metadata["job_id"], kind=metadata["state_kind"]
                 )
+
             self._pending_events.append((None, fence, completion))
         elif kind == "export_state":
             metadata = command["metadata"]
             self._export(self.runtime.export_canonical_state(metadata["session_id"]), metadata, "state")
+        elif kind == "export_inflight":
+            # Preempt one admitted chunk at this step boundary (fast lane ->
+            # batch lane). It may have left denoise since the coordinator
+            # decided; report that instead of exporting stale state.
+            request = dict(command["metadata"])
+            sid = request["session_id"]
+            job = self._metadata.get(sid)
+            task = self.runtime._requests.get(sid)
+            if job is None or task is None or job.get("job_id") != request["job_id"] or task.refreshing:
+                self.emit("inflight_unavailable", session_id=sid, job_id=request["job_id"])
+                return True
+            self._metadata.pop(sid)
+            metadata = dict(
+                job,
+                target_rank=request["target_rank"],
+                state_kind="inflight",
+                step_index=task.step_index,
+                remaining_slack_seconds=job["deadline"] - time.monotonic(),
+            )
+            metadata.pop("deadline", None)
+            self._export(self.runtime.export_inflight(sid), metadata, "inflight")
         elif kind in {"close", "evict"}:
             session_id = command["session_id"]
             if session_id in self._sessions:

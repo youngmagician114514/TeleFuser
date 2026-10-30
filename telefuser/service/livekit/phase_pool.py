@@ -215,6 +215,51 @@ class SharedPhaseQueue:
         return result
 
 
+def plan_inflight_preemption(
+    queue: SharedPhaseQueue,
+    loads: Mapping[int, Any],
+    *,
+    moving: Mapping[str, Any],
+    fits: Callable[[str, int], bool] = lambda session_id, rank: True,
+) -> list[tuple[str, int, int]]:
+    """Choose ordinary chunks to move mid-denoise from fast lanes to batch ranks.
+
+    A fast rank that flowed into batch work keeps ordinary chunks it admitted
+    while idle. Once urgent work is running there or waiting for a fast lane,
+    those chunks pause at step boundaries; moving them to a batch rank with
+    free rows lets them keep progressing and frees the fast lane. Returns
+    ``(session_id, fast_rank, batch_rank)`` without mutating the queue.
+    """
+    if not queue.fast_ranks:
+        return []
+    urgent_waiting = any(task.urgent for task in queue.pending.values())
+    occupied = {rank: 0 for rank in queue.ranks}
+    for rank, rows in queue.active.values():
+        occupied[rank] = occupied.get(rank, 0) + rows
+    batch_ranks = [rank for rank in queue.ranks if rank not in queue.fast_ranks]
+    moves = []
+    for fast in sorted(queue.fast_ranks):
+        if not (urgent_waiting or fast in queue.urgent_active.values()):
+            continue
+        ordinary = sorted(
+            sid
+            for sid, (rank, _) in queue.active.items()
+            if rank == fast and sid not in queue.urgent_active and sid not in moving
+        )
+        for sid in ordinary:
+            rows = queue.active[sid][1]
+            targets = [
+                rank for rank in batch_ranks if occupied[rank] + rows <= loads[rank].slots and fits(sid, rank)
+            ]
+            if not targets:
+                break
+            target = min(targets, key=lambda rank: (loads[rank].outstanding_seconds, occupied[rank], rank))
+            occupied[target] += rows
+            occupied[fast] -= rows
+            moves.append((sid, fast, target))
+    return moves
+
+
 def select_fast_ranks(denoise_ranks: tuple[int, ...], count: int) -> frozenset[int]:
     """Use the highest-numbered denoise ranks as fast lanes; keep at least one batch rank."""
     if count <= 0:

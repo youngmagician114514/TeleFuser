@@ -37,6 +37,16 @@ class PhaseReplayCoordinator:
         from telefuser.service.livekit.phase_channels import PairHandoffQueue
         from telefuser.service.livekit.phase_pool import SharedPhaseQueue
 
+        # Lane options are optional so older callers/tests keep the original policy.
+        for name, default in (
+            ("fast_ranks", 0),
+            ("fast_rows", 3),
+            ("urgent_spill_seconds", None),
+            ("metric_warmup", 0.0),
+            ("inflight_preemption", False),
+        ):
+            if not hasattr(args, name):
+                setattr(args, name, default)
         self.args, self.scenario, self.events, self.plan = args, scenario, events, plan
         self.server, self.loads, self.planner, self.partition = server, loads, planner, partition
         self.handoffs = PairHandoffQueue(server.send)
@@ -53,6 +63,8 @@ class PhaseReplayCoordinator:
             urgent_spill_seconds=args.urgent_spill_seconds,
         )
         self.refresh_queue = SharedPhaseQueue("refresh", partition.refresh_ranks)
+        # Mid-denoise moves from fast lanes: sid -> (source, target, job_id, seconds).
+        self.inflight_moves: dict[str, tuple[int, int, str, float]] = {}
         # Response-metric logs (abot_response_metrics definitions).
         self.response_logs: dict[str, Any] = {}
         self.last_controls: dict[str, tuple[str, ...]] = {}
@@ -225,7 +237,52 @@ class PhaseReplayCoordinator:
         record["metadata"]["remaining_slack_seconds"] = self.active[sid]["deadline"] - self.now()
         self.handoffs.submit(record)
 
+    def _shift_denoise_load(self, sid: str, source: int, target: int, seconds: float) -> None:
+        rows = self.denoise_queue.active[sid][1]
+        self.denoise_queue.active[sid] = (target, rows)
+        self.loads[source].outstanding_seconds = max(0.0, self.loads[source].outstanding_seconds - seconds)
+        self.loads[source].queued_jobs -= 1
+        self.loads[target].outstanding_seconds += seconds
+        self.loads[target].queued_jobs += 1
+
+    def _preempt_fast_lanes(self) -> None:
+        """Move ordinary chunks off busy fast lanes at a step boundary."""
+        from telefuser.service.livekit.phase_pool import plan_inflight_preemption
+
+        def fits(sid: str, rank: int) -> bool:
+            extra = max(0, self.reserved[sid] - self.state_reservations.get((sid, rank), 0))
+            return self.loads[rank].reserved_bytes + extra <= self.loads[rank].kv_budget_bytes
+
+        for sid, source, target in plan_inflight_preemption(
+            self.denoise_queue, self.loads, moving=self.inflight_moves, fits=fits
+        ):
+            active = self.active.get(sid)
+            if active is None or (sid, source) in self.evicting:
+                continue
+            seconds = float(active.get("denoise_seconds", 0.0))
+            self._shift_denoise_load(sid, source, target, seconds)
+            self._reserve_rank(sid, target, self.reserved[sid])
+            self.inflight_moves[sid] = (source, target, active["job_id"], seconds)
+            self.counts["inflight_preemptions_requested"] += 1
+            self.server.send(
+                source,
+                {
+                    "command": "export_inflight",
+                    "metadata": {"session_id": sid, "job_id": active["job_id"], "target_rank": target},
+                },
+            )
+
+    def _revert_inflight_move(self, sid: str) -> None:
+        """The chunk left denoise on its fast lane before the export ran."""
+        source, target, _, seconds = self.inflight_moves.pop(sid)
+        if sid in self.denoise_queue.active and self.denoise_queue.active[sid][0] == target:
+            self._shift_denoise_load(sid, target, source, seconds)
+        self._evict_state(sid, target)
+        self.counts["inflight_preemptions_reverted"] += 1
+
     def _dispatch_pools(self, now: float) -> None:
+        if self.args.inflight_preemption and self.fast_ranks:
+            self._preempt_fast_lanes()
         for phase, pool in (("denoise", self.denoise_queue), ("refresh", self.refresh_queue)):
             choices = pool.dispatch(
                 self.loads,
@@ -372,6 +429,9 @@ class PhaseReplayCoordinator:
         elif event == "handoff_ready":
             sid = record["metadata"]["session_id"]
             phase = record["phase"]
+            move = self.inflight_moves.get(sid)
+            if phase == "latent" and move is not None and move[0] == rank:
+                self._revert_inflight_move(sid)
             if phase in {"latent", "kv"}:
                 kind = "denoise" if phase == "latent" else "refresh"
                 seconds = self.active[sid][f"{kind}_seconds"]
@@ -404,6 +464,23 @@ class PhaseReplayCoordinator:
                 self._send_denoise(sid, target)
             else:
                 self._send_refresh(sid, continuation, target)
+        elif event == "inflight_ready":
+            sid = record["session_id"]
+            move = self.inflight_moves.pop(sid, None)
+            if move is None or move[2] != record["job_id"]:
+                raise RuntimeError(f"Unexpected in-flight import for {sid}: {record}")
+            source, target, _, _ = move
+            self.owners[sid] = target, self.owners[sid][1]
+            active = self.active[sid]
+            active["choice"] = replace(active["choice"], denoise_rank=target)
+            self._evict_state(sid, source)
+            self.counts["inflight_migrations"] += 1
+            self.counts[f"inflight_migrations_at_step{record.get('step_index')}"] += 1
+        elif event == "inflight_unavailable":
+            sid = record["session_id"]
+            move = self.inflight_moves.get(sid)
+            if move is not None and move[2] == record["job_id"]:
+                self._revert_inflight_move(sid)
         elif event == "state_evicted":
             sid = record["session_id"]
             self.evicting.discard((sid, rank))
@@ -544,6 +621,7 @@ class PhaseReplayCoordinator:
                 "fast_ranks": sorted(self.fast_ranks),
                 "fast_rows": self.args.fast_rows,
                 "urgent_spill_seconds": self.args.urgent_spill_seconds,
+                "inflight_preemption": bool(self.args.inflight_preemption),
                 "lane_counts": dict(self.denoise_queue.lane_counts),
             },
             "profile_job_counts": dict(self.profile_counts),
@@ -774,6 +852,11 @@ def main() -> None:
         help="Spill an urgent head to batch ranks after waiting this long for a fast lane (default: never)",
     )
     parser.add_argument("--metric-warmup", type=float, default=0.0, help="Exclude earlier changes from A2F metrics")
+    parser.add_argument(
+        "--inflight-preemption",
+        action="store_true",
+        help="Move ordinary chunks off busy fast lanes mid-denoise (step granularity)",
+    )
     args = parser.parse_args()
     if args.fast_ranks < 0 or args.fast_rows < 3 or args.fast_rows % 3:
         parser.error("--fast-ranks must be >= 0 and --fast-rows a positive multiple of 3")

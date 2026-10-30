@@ -13,6 +13,7 @@ from telefuser.service.livekit.phase_pool import (
     PhaseStateCost,
     SharedPhaseQueue,
     is_urgent_job,
+    plan_inflight_preemption,
     select_fast_ranks,
 )
 from tools.validation.abot_response_metrics import SessionResponseLog, compute_response_metrics
@@ -96,6 +97,30 @@ def test_without_fast_ranks_urgent_flag_is_ignored():
     queue.submit(_task("b", urgent=False, ready_at=0.0, deadline=2.0))
     placed = _dispatch(queue, {1: _Load(), 2: _Load()})
     assert set(placed) == {"a", "b"} and not queue.lane_counts
+
+
+def test_inflight_preemption_moves_ordinary_work_off_a_busy_fast_lane():
+    queue = SharedPhaseQueue("denoise", (1, 2, 3), fast_ranks=frozenset({3}), fast_rows=3)
+    loads = {1: _Load(slots=6), 2: _Load(slots=6), 3: _Load()}
+    loads[1].outstanding_seconds = 1.0
+    # Idle fast lane flowed to batch work: two ordinary chunks run on rank 3.
+    queue.active.update({"steady-a": (3, 3), "steady-b": (3, 3)})
+    assert plan_inflight_preemption(queue, loads, moving={}) == []  # no urgent work: keep them
+    queue.submit(_task("turn", urgent=True, ready_at=0.0))
+    moves = plan_inflight_preemption(queue, loads, moving={})
+    # Both move to batch ranks; the less loaded rank 2 is filled first.
+    assert moves == [("steady-a", 3, 2), ("steady-b", 3, 2)]
+    assert plan_inflight_preemption(queue, loads, moving={"steady-a": object(), "steady-b": object()}) == []
+
+
+def test_inflight_preemption_respects_batch_rows_and_memory():
+    queue = SharedPhaseQueue("denoise", (1, 3), fast_ranks=frozenset({3}), fast_rows=3)
+    loads = {1: _Load(slots=6), 3: _Load()}
+    queue.active.update({"busy": (1, 3), "steady-a": (3, 3), "steady-b": (3, 3), "urgent": (3, 3)})
+    queue.urgent_active["urgent"] = 3
+    # Rank 1 has one free chunk of rows: only one ordinary chunk can move.
+    assert plan_inflight_preemption(queue, loads, moving={}) == [("steady-a", 3, 1)]
+    assert plan_inflight_preemption(queue, loads, moving={}, fits=lambda sid, rank: False) == []
 
 
 def test_lane_helpers():
