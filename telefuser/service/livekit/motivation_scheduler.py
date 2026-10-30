@@ -473,6 +473,16 @@ class ActionJob:
     # show the user's new intent, so it is the latency-critical work served
     # by fast-response workers.
     state_changed: bool = False
+    # True for the first action of a session and for the first action after
+    # a pause (an empty-control interval of at least the session's
+    # ``resume_min_pause_seconds``).  This is the single definition of an
+    # *urgent* job: the user is (re)engaging and sees nothing until it runs.
+    # A changed intent alone is not urgent.
+    resumed: bool = False
+
+    @property
+    def urgent(self) -> bool:
+        return self.kind == "action" and self.resumed
 
 
 @dataclass
@@ -526,6 +536,13 @@ class SessionSchedulingState:
     last_released_controls: tuple[str, ...] = ()
     # Number of stale pending actions removed by the latest submission.
     collapsed_jobs: int = 0
+    # Pause tracking for ``ActionJob.resumed``. Empty controls start a pause;
+    # the next non-empty input ends it and, if the pause lasted at least
+    # ``resume_min_pause_seconds`` (brief all-keys-up gaps do not count),
+    # marks the next released action as a resume.
+    resume_min_pause_seconds: float = 1.0
+    paused_since: float | None = None
+    resume_pending: bool = False
 
     def __post_init__(self) -> None:
         if not self.session_id:
@@ -605,8 +622,19 @@ class SessionSchedulingState:
         self.advance_to(now)
         canonical = tuple(sorted({str(control) for control in controls if str(control)}))
         self.latest_controls = canonical
+        if not canonical:
+            if self.paused_since is None:
+                self.paused_since = now
+        elif self.paused_since is not None:
+            if now - self.paused_since >= self.resume_min_pause_seconds - EPSILON:
+                self.resume_pending = True
+            self.paused_since = None
         if not release or not canonical or self.departed:
             return False
+        # The first action of a session and the first one after a pause are
+        # the urgent jobs (see ``ActionJob.resumed``).
+        resumed = not self.action_seen or self.resume_pending
+        self.resume_pending = False
         # A not-yet-dispatched idle sentinel describes the old no-action state.
         # A new action makes it stale and drops only that pending sentinel; an
         # idle job already in flight is retained and its generated video remains
@@ -631,12 +659,22 @@ class SessionSchedulingState:
             state_version=next_version,
             sequence=sequence,
             state_changed=state_changed,
+            resumed=resumed,
         )
         had_pending = self.pending_action is not None
         if self.pending_action is None:
             self.pending_action = job
             self.state_version = next_version
             return True
+        if resumed:
+            # Actions queued before the pause show an intent the user left;
+            # the urgent resume replaces them so it is always the session's
+            # queue head (no priority inversion behind stale ordinary jobs).
+            self.collapsed_jobs = self.pending_action_count
+            self.pending_action_queue.clear()
+            self.pending_action = job
+            self.state_version = next_version
+            return False
         if collapse_on_change and state_changed:
             self.collapsed_jobs = self.pending_action_count
             self.pending_action_queue.clear()
@@ -3130,8 +3168,9 @@ class MotivationScheduler:
     ) -> DispatchCandidate | None:
         """Select the best Motivation compute candidate on one GPU only.
 
-        On a fast worker the search is restricted to B1, and a ready
-        state-changing action is served before any continuation job.
+        On a fast worker the search is restricted to B1, and a ready urgent
+        action (a session's first action or the first after a pause, see
+        ``ActionJob.resumed``) is served before any continuation job.
         """
         with self._lock:
             gpu = self._gpus.get(gpu_id)
@@ -3153,7 +3192,7 @@ class MotivationScheduler:
                     if state.in_flight is None
                     and (job := state.ready_job(include_idle=include_idle)) is not None
                 ]
-                urgent = [state for state, job in ready if job.kind == "action" and job.state_changed]
+                urgent = [state for state, job in ready if job.urgent]
                 residents = urgent or [state for state, _ in ready]
             eligible = {state.session_id for state in residents}
         if not eligible:

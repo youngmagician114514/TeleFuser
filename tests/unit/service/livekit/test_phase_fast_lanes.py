@@ -195,10 +195,12 @@ def test_lane_helpers():
     assert select_fast_ranks((1, 2, 3), 0) == frozenset()
     with pytest.raises(ValueError):
         select_fast_ranks((1,), 1)
-    action = SimpleNamespace(kind="action", state_changed=False)
+    action = SimpleNamespace(kind="action", state_changed=False, resumed=False)
     assert is_urgent_job(action, 0) and not is_urgent_job(action, 3)
-    assert is_urgent_job(SimpleNamespace(kind="action", state_changed=True), 3)
-    assert not is_urgent_job(SimpleNamespace(kind="idle", state_changed=True), 0)
+    # A changed intent alone is ordinary; a resume after a pause is urgent.
+    assert not is_urgent_job(SimpleNamespace(kind="action", state_changed=True, resumed=False), 3)
+    assert is_urgent_job(SimpleNamespace(kind="action", state_changed=False, resumed=True), 3)
+    assert not is_urgent_job(SimpleNamespace(kind="idle", state_changed=True, resumed=True), 0)
 
 
 class _Task:
@@ -248,3 +250,14 @@ def test_response_metrics_definitions():
     assert result["a2f_gen_slo_1s_with_misses"] == pytest.approx(2 / 3)
     starved = compute_response_metrics({"s": log, "t": SessionResponseLog(arrival=0.0)})
     assert starved["ttfc_missing_sessions"] == 1
+
+
+def test_engagement_metrics_cover_first_input_and_resumes():
+    log = SessionResponseLog(arrival=0.0, departure=20.0)
+    log.generated = [(0.5, 1.0, 12), (1.5, 2.2, 12), (6.0, 6.5, 12)]
+    log.engagements = [(0.2, "first"), (5.8, "resume"), (9.0, "resume")]
+    result = compute_response_metrics({"s": log})
+    assert result["engage_first_gen_seconds"]["max"] == pytest.approx(0.8)  # 1.0 - 0.2
+    assert result["engage_resume_gen_seconds"]["max"] == pytest.approx(0.7)  # 6.5 - 5.8
+    assert result["engagements_unanswered"] == 1  # the 9.0 resume has no later chunk
+    assert result["engage_gen_slo_1s_with_misses"] == pytest.approx(2 / 3)

@@ -125,6 +125,13 @@ class _ABotWorldLiveKitSession:
     # Monotonic time of the last change to the canonical control set. Plain
     # heartbeats with unchanged controls do not move it.
     controls_changed_at: float = 0.0
+    # Urgency (same definition as ``ActionJob.resumed``): the session's first
+    # action, or the first action after empty controls lasting at least the
+    # service's ``resume_min_pause_seconds``. ``engaged_at`` is the input time
+    # that made the next chunk urgent; ``None`` once that chunk is admitted.
+    paused_since: float | None = None
+    engaged_at: float | None = None
+    ever_engaged: bool = False
     next_chunk_index: int = 0
     active: bool = True
     worker: threading.Thread | None = None
@@ -307,6 +314,7 @@ class ABotWorldLiveKitService:
         step_preempt_urgent: bool = True,
         step_max_batch_size: int | None = None,
         step_urgent_reserve: int = 1,
+        resume_min_pause_seconds: float = 1.0,
     ) -> None:
         if execution_granularity not in {"chunk", "step"}:
             raise ValueError("execution_granularity must be 'chunk' or 'step'")
@@ -451,6 +459,9 @@ class ABotWorldLiveKitService:
         # before it can start stepping. Waves still hold at most
         # step_max_batch_size sessions; reserve tasks share them by priority.
         self.step_urgent_reserve = int(step_urgent_reserve)
+        if not math.isfinite(float(resume_min_pause_seconds)) or resume_min_pause_seconds < 0:
+            raise ValueError("resume_min_pause_seconds must be a non-negative finite number")
+        self.resume_min_pause_seconds = float(resume_min_pause_seconds)
         self._step_urgent_admissions = 0
         self._step_runtime_lock = threading.Lock()
         self._step_runtime: Any | None = None
@@ -881,6 +892,7 @@ class ABotWorldLiveKitService:
             now = time.monotonic()
             if frozenset(state.controls) != previous_controls:
                 state.controls_changed_at = now
+            self._track_engagement_locked(state, now)
             motivation = chunk.get("motivation")
             state.motivation_one_shot = isinstance(motivation, dict) and bool(motivation.get("one_shot"))
             motivation_kind = str(motivation.get("kind", "")) if isinstance(motivation, dict) else ""
@@ -1036,6 +1048,7 @@ class ABotWorldLiveKitService:
         if set(applied_controls) != state.controls:
             state.controls_changed_at = now
         state.controls = set(applied_controls)
+        self._track_engagement_locked(state, now)
         state.motivation_one_shot = True
         state.motivation_kind = str(motivation.get("kind", "action"))
         state.motivation_job_id = str(motivation.get("job_id")) if motivation.get("job_id") else None
@@ -2011,11 +2024,27 @@ class ABotWorldLiveKitService:
         finally:
             self._abandon_step_tasks(runtime)
 
+    def _track_engagement_locked(self, state: _ABotWorldLiveKitSession, now: float) -> None:
+        """Mark the next chunk urgent on a first input or a resume after a pause."""
+        if not state.controls:
+            if state.paused_since is None:
+                state.paused_since = now
+            return
+        paused_since, state.paused_since = state.paused_since, None
+        if not state.ever_engaged:
+            state.ever_engaged = True
+            state.engaged_at = now
+        elif paused_since is not None and now - paused_since >= self.resume_min_pause_seconds - 1e-9:
+            state.engaged_at = now
+
     def _step_intent_urgency(self, state: _ABotWorldLiveKitSession, applied: Mapping[str, bool]) -> tuple[bool, float]:
-        """A task is urgent when it carries controls the session has not yet been admitted with."""
-        previous = self._step_last_controls.get(state.session_id)
-        urgent = previous is not None and frozenset(applied) != previous
-        return urgent, (state.controls_changed_at if urgent else 0.0)
+        """Urgent = first action or first action after a pause (``ActionJob.resumed``).
+
+        A changed intent alone is not urgent. Returns the engagement time,
+        which orders urgent tasks FIFO.
+        """
+        engaged_at = state.engaged_at
+        return engaged_at is not None, (engaged_at if engaged_at is not None else 0.0)
 
     def _select_step_admissions_locked(
         self, now: float
@@ -2133,9 +2162,11 @@ class ABotWorldLiveKitService:
             logger.exception("ABot step admission failed for session %s", state.session_id)
             self._fail_step_sessions([state], exc)
             return
-        # Urgency compares against the last *admitted* controls, so the next
-        # chunk with unchanged controls is ordinary again.
+        # The engagement is answered by this chunk; later chunks are ordinary.
         self._step_last_controls[state.session_id] = frozenset(applied)
+        if urgent:
+            with state.lock:
+                state.engaged_at = None
         if state.pipeline_session.lifecycle == ABotWorldSessionLifecycle.SUSPENDED:
             state.pipeline_session.lifecycle = ABotWorldSessionLifecycle.ACTIVE
         self._step_tasks[state.session_id] = _StepLaneTask(

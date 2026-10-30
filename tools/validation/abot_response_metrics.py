@@ -5,6 +5,12 @@ Definitions (all times on the replay clock, seconds):
 * **TTFC** (SlackServe, arXiv 2606.15319 §7.1): session arrival to its first
   generated chunk. Sessions that never receive a chunk are reported as
   ``ttfc_missing`` instead of being dropped.
+* **Engage-gen / Engage-vis** (primary): an *engagement* is a session's first
+  non-empty input or its first non-empty input after a pause (empty controls
+  for at least the scheduler's ``resume_min_pause_seconds``). It is answered
+  by the first generated Job released at or after it; latency is reported at
+  generation and at the visible playout start. These are exactly the inputs
+  the scheduler treats as urgent. ``first`` and ``resume`` are also split.
 * **A2F-gen**: a *change* is an input whose non-empty control set differs
   from the session's previous non-empty set. It is answered by the first
   generated Job released at or after the change. If another change arrives
@@ -34,6 +40,8 @@ class SessionResponseLog:
     departure: float | None = None
     changes: list[float] = field(default_factory=list)
     generated: list[tuple[float, float, int]] = field(default_factory=list)
+    # (input time, "first" | "resume")
+    engagements: list[tuple[float, str]] = field(default_factory=list)
 
 
 def _percentile(values: Sequence[float], q: float) -> float | None:
@@ -81,6 +89,10 @@ def compute_response_metrics(
     """Summarize TTFC, A2F-gen and A2F-vis; changes before ``warmup_seconds`` are excluded."""
     ttfc, a2f_gen, a2f_vis = [], [], []
     missing_ttfc = superseded = unanswered = changes_total = 0
+    engage: dict[str, dict[str, list[float]]] = {
+        kind: {"gen": [], "vis": []} for kind in ("all", "first", "resume")
+    }
+    engage_unanswered = 0
     for log in sessions.values():
         chunks = sorted(log.generated, key=lambda item: item[1])
         end = log.departure if log.departure is not None else math.inf
@@ -91,6 +103,17 @@ def compute_response_metrics(
         by_release = sorted(log.generated, key=lambda item: item[0])
         releases = [item[0] for item in by_release]
         visible = dict(zip((item[1] for item in chunks), _playout_starts(chunks, fps), strict=True))
+        for engaged_at, kind in sorted(log.engagements):
+            if kind == "resume" and engaged_at < warmup_seconds:
+                continue  # first inputs are never excluded: they define TTFC-like start-up
+            position = bisect.bisect_left(releases, engaged_at - 1e-9)
+            answer = by_release[position] if position < len(by_release) else None
+            if answer is None or answer[1] > end:
+                engage_unanswered += 1
+                continue
+            for bucket in ("all", kind):
+                engage[bucket]["gen"].append(answer[1] - engaged_at)
+                engage[bucket]["vis"].append(visible[answer[1]] - engaged_at)
         changes = sorted(log.changes)
         for index, changed_at in enumerate(changes):
             if changed_at < warmup_seconds:
@@ -107,7 +130,19 @@ def compute_response_metrics(
                 continue
             a2f_gen.append(answer[1] - changed_at)
             a2f_vis.append(visible[answer[1]] - changed_at)
+    engaged = engage["all"]["gen"]
     return {
+        "engage_gen_seconds": _distribution(engaged, thresholds),
+        "engage_vis_seconds": _distribution(engage["all"]["vis"], thresholds),
+        "engage_first_gen_seconds": _distribution(engage["first"]["gen"], thresholds),
+        "engage_resume_gen_seconds": _distribution(engage["resume"]["gen"], thresholds),
+        "engage_resume_vis_seconds": _distribution(engage["resume"]["vis"], thresholds),
+        "engagements_unanswered": engage_unanswered,
+        "engage_gen_slo_1s_with_misses": (
+            sum(value <= 1.0 + _EPSILON for value in engaged) / (len(engaged) + engage_unanswered)
+            if engaged or engage_unanswered
+            else None
+        ),
         "ttfc_seconds": _distribution(ttfc, thresholds),
         "ttfc_missing_sessions": missing_ttfc,
         "a2f_gen_seconds": _distribution(a2f_gen, thresholds),

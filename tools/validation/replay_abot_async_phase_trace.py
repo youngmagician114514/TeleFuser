@@ -46,6 +46,7 @@ class PhaseReplayCoordinator:
             ("inflight_preemption", False),
             ("inflight_min_remaining_steps", 2),
             ("urgent_priority", False),
+            ("resume_min_pause", 1.0),
         ):
             if not hasattr(args, name):
                 setattr(args, name, default)
@@ -73,6 +74,7 @@ class PhaseReplayCoordinator:
         # Response-metric logs (abot_response_metrics definitions).
         self.response_logs: dict[str, Any] = {}
         self.last_controls: dict[str, tuple[str, ...]] = {}
+        self.pause_started: dict[str, float] = {}
         self.decode_owners, self.state_reservations, self.pending_state = {}, {}, {}
         self.copy_reservations = {}
         self.evicting = set()
@@ -105,11 +107,20 @@ class PhaseReplayCoordinator:
                 self.response_logs[sid] = SessionResponseLog(arrival=event.at)
             elif event.kind == "departure" and sid in self.response_logs:
                 self.response_logs[sid].departure = event.at
-            elif event.kind == "control" and event.controls and sid in self.response_logs:
-                controls = tuple(sorted(event.controls))
-                if sid in self.last_controls and controls != self.last_controls[sid]:
-                    self.response_logs[sid].changes.append(event.at)
-                self.last_controls[sid] = controls
+            elif event.kind == "control" and sid in self.response_logs:
+                log = self.response_logs[sid]
+                if not event.controls:
+                    self.pause_started.setdefault(sid, event.at)
+                else:
+                    controls = tuple(sorted(event.controls))
+                    paused_at = self.pause_started.pop(sid, None)
+                    if sid not in self.last_controls:
+                        log.engagements.append((event.at, "first"))
+                    elif paused_at is not None and event.at - paused_at >= self.args.resume_min_pause - 1e-9:
+                        log.engagements.append((event.at, "resume"))
+                    elif controls != self.last_controls[sid]:
+                        log.changes.append(event.at)
+                    self.last_controls[sid] = controls
             if event.kind == "arrival":
                 self.states[sid] = SessionSchedulingState(
                     session_id=sid,
@@ -118,6 +129,7 @@ class PhaseReplayCoordinator:
                     quality_ema=1.0,
                     pending_action_slots=self.args.pending_slots,
                     last_updated_at=now,
+                    resume_min_pause_seconds=self.args.resume_min_pause,
                 )
             elif event.kind == "departure":
                 self.counts["actions_dropped_on_departure"] += self.states[sid].pending_action_count
@@ -896,6 +908,12 @@ def main() -> None:
         "--urgent-priority",
         action="store_true",
         help="Emergent lanes: no dedicated fast ranks; urgent Jobs dispatch FIFO first and lead every step",
+    )
+    parser.add_argument(
+        "--resume-min-pause",
+        type=float,
+        default=1.0,
+        help="Empty-control seconds after which the next action is a resume (urgent)",
     )
     args = parser.parse_args()
     if args.fast_ranks < 0 or args.fast_rows < 3 or args.fast_rows % 3:

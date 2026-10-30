@@ -83,32 +83,43 @@ def test_step_lane_generates_ordered_chunks_and_releases_sessions():
     assert not service._step_tasks and not service._step_runtime._requests
 
 
-def test_changed_controls_preempt_other_tasks_at_step_boundaries():
-    # One ordinary slot plus one urgent-only reserve slot: an intent change is
+def test_resume_after_pause_is_urgent_but_a_changed_intent_is_not():
+    # One ordinary slot plus one urgent-only reserve slot: a resume is
     # admitted while the other session holds the ordinary slot, then leads
     # every wave while that session pauses at its step boundary.
-    service = _service(step_max_batch_size=1, step_urgent_reserve=1)
+    service = _service(step_max_batch_size=1, step_urgent_reserve=1, resume_min_pause_seconds=0.2)
     service.start()
     try:
-        for session_id in ("steady", "turning"):
+        for session_id in ("steady", "resuming"):
             service.create_session({"session_id": session_id})
             service.push_chunk(session_id, {"type": "control_state", "controls": ["W"]})
-        for session_id in ("steady", "turning"):
-            _next_chunk(service, session_id)
-        assert service._step_urgent_led_waves == 0  # unchanged controls are never urgent
-        service.push_chunk("turning", {"type": "control_state", "controls": ["D"]})
+        for session_id in ("steady", "resuming"):
+            first = _next_chunk(service, session_id)
+            assert first["scheduler"]["urgent"] is True  # a session's first chunk is urgent
+        led = service._step_urgent_led_waves
+        # A changed intent alone is ordinary.
+        service.push_chunk("resuming", {"type": "control_state", "controls": ["D"]})
         deadline = time.monotonic() + 60
-        answer = None
-        while answer is None and time.monotonic() < deadline:
-            payload = _next_chunk(service, "turning")
+        changed = None
+        while changed is None and time.monotonic() < deadline:
+            payload = _next_chunk(service, "resuming")
             if payload["controls"] == ["D"]:
-                answer = payload
-        assert answer is not None and answer["scheduler"]["urgent"] is True
-        assert service._step_urgent_led_waves >= 5  # four denoise steps plus refresh
-        assert service._step_urgent_admissions + service._step_preemptive_waves > 0
-        # The next chunk with unchanged controls is ordinary again.
-        follow = _next_chunk(service, "turning")
-        assert follow["controls"] == ["D"] and follow["scheduler"]["urgent"] is False
+                changed = payload
+        assert changed is not None and changed["scheduler"]["urgent"] is False
+        assert service._step_urgent_led_waves == led
+        # A pause longer than the threshold makes the next action urgent.
+        service.push_chunk("resuming", {"type": "control_state", "controls": []})
+        time.sleep(0.4)
+        service.push_chunk("resuming", {"type": "control_state", "controls": ["D"]})
+        resumed = None
+        while resumed is None and time.monotonic() < deadline:
+            payload = _next_chunk(service, "resuming")
+            if payload["scheduler"]["urgent"]:
+                resumed = payload
+        assert resumed is not None and resumed["controls"] == ["D"]
+        assert service._step_urgent_led_waves >= led + 5  # four denoise steps plus refresh
+        follow = _next_chunk(service, "resuming")
+        assert follow["scheduler"]["urgent"] is False
     finally:
         service.stop(close_pipeline=False)
 
@@ -126,11 +137,12 @@ def test_urgent_admission_jumps_ordinary_backlog():
             for session_id, state in states.items():
                 service._step_last_controls[session_id] = frozenset({"W"})
                 with state.lock:
-                    state.controls = {"D"} if session_id == "c" else {"W"}
-                    state.controls_changed_at = now
+                    state.controls = {"W"}
+                    state.ever_engaged = True
+                    state.engaged_at = now if session_id == "c" else None
                     state.ready_since = now - (1.0 if session_id != "c" else 0.0)
             admitted = service._select_step_admissions_locked(now)
-        # c changed its intent, so it takes the only slot ahead of a and b.
+        # c resumed after a pause, so it takes the only slot ahead of a and b.
         assert [item[0].session_id for item in admitted] == ["c"] and admitted[0][3] is True
         for item in admitted:
             with item[0].lock:

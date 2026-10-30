@@ -284,8 +284,13 @@ def select_fast_ranks(denoise_ranks: tuple[int, ...], count: int) -> frozenset[i
 
 
 def is_urgent_job(job: Any, chunk_start: int) -> bool:
-    """A session's first action chunk, or an action that changes its intent."""
-    return job.kind == "action" and (chunk_start == 0 or bool(getattr(job, "state_changed", False)))
+    """A session's first action chunk or its first action after a pause.
+
+    Mirrors ``ActionJob.urgent``; ``chunk_start == 0`` keeps a session's
+    first generated chunk urgent even for callers that construct jobs
+    without pause tracking. A changed intent alone is not urgent.
+    """
+    return job.kind == "action" and (chunk_start == 0 or bool(getattr(job, "resumed", False)))
 
 
 def state_copy_seconds(

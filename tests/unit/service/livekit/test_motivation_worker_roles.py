@@ -78,26 +78,71 @@ def test_fast_worker_runs_b1_where_batch_worker_would_batch() -> None:
     assert candidate.policy_name == "motivation-fast"
 
 
-def test_fast_worker_serves_state_changing_action_before_continuation() -> None:
+def test_urgent_is_first_action_or_resume_after_pause_not_a_changed_intent() -> None:
+    from telefuser.service.livekit.motivation_scheduler import SessionSchedulingState
+
+    state = SessionSchedulingState("s", "gpu-0", 0.0, 1.0, pending_action_slots=8, resume_min_pause_seconds=1.0)
+
+    def newest():
+        return state.pending_action_queue[-1] if state.pending_action_queue else state.pending_action
+
+    state.submit_action(job_id="a", controls=["W"], now=0.0, release=True)
+    assert newest().urgent  # first action of the session
+    state.submit_action(job_id="b", controls=["D"], now=0.5, release=True)
+    assert newest().state_changed and not newest().urgent
+    # A brief all-keys-up gap is not a pause.
+    state.submit_action(job_id="-", controls=[], now=1.0, release=False)
+    state.submit_action(job_id="c", controls=["D"], now=1.4, release=True)
+    assert newest().job_id == "c" and not newest().urgent
+    # A pause of at least resume_min_pause_seconds makes the next action urgent,
+    # even with the same keys as before.
+    state.submit_action(job_id="-", controls=[], now=2.0, release=False)
+    state.submit_action(job_id="d", controls=["D"], now=3.5, release=False)
+    state.submit_action(job_id="e", controls=["D"], now=4.0, release=True)
+    assert newest().job_id == "e" and newest().urgent and not newest().state_changed
+
+
+def test_resume_replaces_stale_queued_actions_so_it_is_the_queue_head() -> None:
+    from telefuser.service.livekit.motivation_scheduler import SessionSchedulingState
+
+    state = SessionSchedulingState("s", "gpu-0", 0.0, 1.0, pending_action_slots=4, resume_min_pause_seconds=1.0)
+    for index, at in enumerate((0.0, 0.5, 1.0)):
+        state.submit_action(job_id=f"old-{index}", controls=["W"], now=at, release=True)
+    assert state.pending_action_count == 3
+    state.submit_action(job_id="-", controls=[], now=1.2, release=False)
+    state.submit_action(job_id="resume", controls=["A"], now=2.5, release=True)
+    # No priority inversion: the urgent resume is the session's only pending job.
+    assert state.pending_action.job_id == "resume" and state.pending_action.urgent
+    assert state.pending_action_count == 1 and state.collapsed_jobs == 3
+
+
+def test_fast_worker_serves_urgent_resume_before_continuation() -> None:
     scheduler = _scheduler()
     scheduler.register_session("steady", owner_gpu="gpu-0", now=0.0)
-    scheduler.register_session("turning", owner_gpu="gpu-0", now=0.0)
+    scheduler.register_session("resuming", owner_gpu="gpu-0", now=0.0)
     scheduler.submit_action("steady", ["W"], now=0.0)
     first = scheduler.find_best_local("gpu-0", now=0.0)
     scheduler.complete(scheduler.reserve(first, now=0.0), completed_at=0.6)
     scheduler.submit_action("steady", ["W"], now=1.0)
-    scheduler.submit_action("turning", ["W"], now=1.0)
+    scheduler.submit_action("resuming", ["W"], now=1.0)
     scheduler.complete(scheduler.reserve(scheduler.find_best_local("gpu-0", now=1.0), now=1.0), completed_at=1.6)
-    # Now both sessions have run once. "steady" repeats W, "turning" turns.
+    # Both sessions have run. "steady" continues; "resuming" pauses, then
+    # resumes with the same keys, and only the resume is urgent.
     pending = {state.session_id for state in scheduler.sessions() if state.pending_action is not None}
-    for session_id in ("steady", "turning"):
-        if session_id not in pending:
-            scheduler.submit_action(session_id, ["W"], now=2.0)
-    scheduler.submit_action("turning", ["D"], now=2.0)
-    scheduler.refresh_worker_roles(now=2.0)
+    if "steady" not in pending:
+        scheduler.submit_action("steady", ["W"], now=2.0)
+    while scheduler.session("resuming").pending_action is not None:
+        scheduler.complete(
+            scheduler.reserve(scheduler.find_best_local("gpu-0", now=2.0), now=2.0), completed_at=2.0
+        )
+        if scheduler.session("steady").pending_action is None:
+            scheduler.submit_action("steady", ["W"], now=2.0)
+    scheduler.submit_action("resuming", [], now=2.0, release=False)
+    scheduler.submit_action("resuming", ["W"], now=3.5)
+    scheduler.refresh_worker_roles(now=3.5)
     assert scheduler.worker_role("gpu-0") == "fast"
-    candidate = scheduler.find_best_local("gpu-0", now=2.0)
-    assert candidate.session_ids == ("turning",)
+    candidate = scheduler.find_best_local("gpu-0", now=3.5)
+    assert candidate.session_ids == ("resuming",)
 
 
 def test_fast_worker_returns_to_batch_under_demand_with_cooldown() -> None:
