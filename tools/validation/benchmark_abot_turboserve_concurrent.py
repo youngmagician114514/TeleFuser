@@ -165,6 +165,7 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
         execution_granularity=args.execution_granularity,
         step_preempt_urgent=not args.no_step_preemption,
         step_max_batch_size=args.step_max_batch_size,
+        step_urgent_reserve=args.step_urgent_reserve,
     )
     dispatch_records: list[dict[str, Any]] = []
     if args.trace_output is not None:
@@ -187,6 +188,8 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
     step_stats = {
         "waves": service._step_waves,
         "preemptive_waves": service._step_preemptive_waves,
+        "urgent_led_waves": service._step_urgent_led_waves,
+        "urgent_reserve_admissions": service._step_urgent_admissions,
         "mean_rows_per_wave": service._step_rows / service._step_waves if service._step_waves else 0.0,
     }
     first_chunks = [result["first_chunk_seconds"] for result in results if result["first_chunk_seconds"] is not None]
@@ -218,6 +221,7 @@ async def _benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "execution_granularity": args.execution_granularity,
             "step_preemption": not args.no_step_preemption,
             "step_max_batch_size": args.step_max_batch_size,
+            "step_urgent_reserve": args.step_urgent_reserve,
         },
         "elapsed_seconds": elapsed,
         "received_frames": total_frames,
@@ -334,7 +338,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--trace-warmup-seconds", type=float, default=10.0)
     parser.add_argument("--execution-granularity", choices=("chunk", "step"), default="chunk")
     parser.add_argument("--step-max-batch-size", type=int, default=None)
-    parser.add_argument("--no-step-preemption", action="store_true", help="Step mode batches all compatible tasks")
+    parser.add_argument(
+        "--step-urgent-reserve", type=int, default=1, help="Extra step-task slots usable only by intent changes"
+    )
+    parser.add_argument(
+        "--no-step-preemption", action="store_true", help="Step mode ignores intent urgency (deadline order only)"
+    )
     args = parser.parse_args()
     if args.sessions < 1 or args.duration_seconds <= 0 or args.arrival_window_seconds < 0:
         parser.error("sessions and duration must be positive; arrival window must be non-negative")
@@ -352,6 +361,8 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--execution-granularity step requires --control-latent-frames 3")
     if args.step_max_batch_size is not None and args.step_max_batch_size < 1:
         parser.error("--step-max-batch-size must be positive")
+    if args.step_urgent_reserve < 0:
+        parser.error("--step-urgent-reserve must be non-negative")
     return args
 
 

@@ -122,6 +122,9 @@ class _ABotWorldLiveKitSession:
     control_idle_timeout: float = 10.0
     controls: set[str] = field(default_factory=set)
     last_control_at: float = field(default_factory=time.monotonic)
+    # Monotonic time of the last change to the canonical control set. Plain
+    # heartbeats with unchanged controls do not move it.
+    controls_changed_at: float = 0.0
     next_chunk_index: int = 0
     active: bool = True
     worker: threading.Thread | None = None
@@ -207,6 +210,8 @@ class _StepLaneTask:
     trace: dict[str, Any]
     selected_at: float
     urgent: bool
+    # Intent-change time this task answers; orders urgent tasks oldest first.
+    urgent_since: float = 0.0
     first_step_at: float | None = None
     last_step_completed_at: float | None = None
     model_seconds: float = 0.0
@@ -301,6 +306,7 @@ class ABotWorldLiveKitService:
         execution_granularity: str = "chunk",
         step_preempt_urgent: bool = True,
         step_max_batch_size: int | None = None,
+        step_urgent_reserve: int = 1,
     ) -> None:
         if execution_granularity not in {"chunk", "step"}:
             raise ValueError("execution_granularity must be 'chunk' or 'step'")
@@ -438,13 +444,23 @@ class ABotWorldLiveKitService:
         )
         if self.step_max_batch_size > max_batch_size:
             raise ValueError("step_max_batch_size cannot exceed max_batch_size")
+        if isinstance(step_urgent_reserve, bool) or not isinstance(step_urgent_reserve, int) or step_urgent_reserve < 0:
+            raise ValueError("step_urgent_reserve must be a non-negative integer")
+        # Extra admitted-task slots usable only by sessions whose intent just
+        # changed, so a new action never waits for a running chunk to finish
+        # before it can start stepping. Waves still hold at most
+        # step_max_batch_size sessions; reserve tasks share them by priority.
+        self.step_urgent_reserve = int(step_urgent_reserve)
+        self._step_urgent_admissions = 0
         self._step_runtime_lock = threading.Lock()
         self._step_runtime: Any | None = None
         self._step_tasks: dict[str, _StepLaneTask] = {}
         self._step_policy_backlog: list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember, bool]] = []
         self._step_last_controls: dict[str, frozenset[str]] = {}
+        self._step_unparkable: set[str] = set()
         self._step_waves = 0
         self._step_preemptive_waves = 0
+        self._step_urgent_led_waves = 0
         self._step_rows = 0
         self._sessions: dict[str, _ABotWorldLiveKitSession] = {}
         self._round_robin_order: deque[str] = deque()
@@ -507,9 +523,13 @@ class ABotWorldLiveKitService:
         with self._step_runtime_lock:
             if self._step_runtime is None:
                 # Slots count whole latent rows: one F=3 chunk occupies three.
+                # Single-GPU paged execution keeps one shared KV row per
+                # session instead of per-sibling dense copies; measured on H100
+                # it matches native per-forward cost (dense is ~33% slower).
                 self._step_runtime = self.create_latent_step_runtime(
                     max_batch_size=3 * self.step_max_batch_size,
                     backend="eager",
+                    local_execution=True,
                 )
             return self._step_runtime
 
@@ -531,6 +551,7 @@ class ABotWorldLiveKitService:
         backend: str = "eager",
         max_graphs: int = 4,
         refresh_ranks: Sequence[int] = (),
+        local_execution: bool = False,
     ) -> Any:
         """Create a latent-step driver wired to this service's async output path.
 
@@ -547,6 +568,7 @@ class ABotWorldLiveKitService:
             postprocess_submitter=self._submit_frame_postprocess,
             decode_submitter=self._submit_vae_decode,
             refresh_ranks=refresh_ranks,
+            local_execution=local_execution,
         )
 
     def publish_latent_step_output(
@@ -831,6 +853,7 @@ class ABotWorldLiveKitService:
             if not state.active:
                 return
             was_controlled = bool(state.controls)
+            previous_controls = frozenset(state.controls)
             if message_type == "stop":
                 state.active = False
                 state.controls.clear()
@@ -856,6 +879,8 @@ class ABotWorldLiveKitService:
             else:
                 raise ValueError(f"Unsupported ABot control message type: {message_type}")
             now = time.monotonic()
+            if frozenset(state.controls) != previous_controls:
+                state.controls_changed_at = now
             motivation = chunk.get("motivation")
             state.motivation_one_shot = isinstance(motivation, dict) and bool(motivation.get("one_shot"))
             motivation_kind = str(motivation.get("kind", "")) if isinstance(motivation, dict) else ""
@@ -1008,6 +1033,8 @@ class ABotWorldLiveKitService:
     ) -> None:
         """Install one queued lease in the service's physical lane."""
 
+        if set(applied_controls) != state.controls:
+            state.controls_changed_at = now
         state.controls = set(applied_controls)
         state.motivation_one_shot = True
         state.motivation_kind = str(motivation.get("kind", "action"))
@@ -1098,6 +1125,7 @@ class ABotWorldLiveKitService:
             self._sessions.pop(session_id, None)
             self._migration_tensor_layouts.pop(session_id, None)
             self._step_last_controls.pop(session_id, None)
+            self._step_unparkable.discard(session_id)
             self._discard_from_round_robin(session_id)
         self._workload_detector.record_departure(session_id)
         self._close_pipeline_session(state.pipeline_session)
@@ -1912,18 +1940,19 @@ class ABotWorldLiveKitService:
 
         Every iteration (1) admits newly ready sessions and queued policy
         leases as resumable F=3 latent-step tasks, then (2) runs one physical
-        wave.  A task whose controls differ from its session's previous chunk
-        is urgent; with ``step_preempt_urgent`` the wave contains only urgent
-        tasks, so other tasks pause at their step boundary and resume in a
-        later wave.  Otherwise every compatible task is batched, mixing
-        diffusion steps.  A session never has two tasks, so a newer intent of
-        a running session waits for that chunk to finish.
+        wave.  A task whose controls differ from its session's previously
+        admitted chunk is urgent.  With ``step_preempt_urgent`` urgent
+        candidates are admitted first and may use ``step_urgent_reserve``
+        extra slots; in each wave urgent tasks lead and ordinary tasks fill
+        the remaining rows, so an ordinary task pauses at a step boundary only
+        when rows are exhausted.  A session never has two tasks, so a newer
+        intent of a running session waits for that chunk to finish.
         """
         runtime = self._ensure_step_runtime()
         assert runtime is not None
         try:
             while True:
-                admissions: list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember]] = []
+                admissions: list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember, bool, float]] = []
                 with self._scheduler_condition:
                     if self._scheduler_stopping:
                         return
@@ -1938,56 +1967,18 @@ class ABotWorldLiveKitService:
                         self._step_policy_backlog.extend(
                             zip(policy_batch.states, policy_batch.controls, policy_batch.members, activation, strict=True)
                         )
-                    # A lease for a session whose previous chunk is still
-                    # stepping waits here; one session never owns two tasks.
-                    retained = []
-                    admitted_ids: set[str] = set()
-                    admission_limit = max(1, int(self.step_max_batch_size))
-                    for state, applied, member, activate_later in self._step_policy_backlog:
-                        if (
-                            state.session_id in self._step_tasks
-                            or state.session_id in admitted_ids
-                            or len(self._step_tasks) + len(admissions) >= admission_limit
-                        ):
-                            retained.append((state, applied, member, activate_later))
-                            continue
-                        with state.lock:
-                            if not state.active:
-                                state.in_flight = False
-                                continue
-                            if activate_later:
-                                self._activate_policy_state(
-                                    state,
-                                    applied,
-                                    {"job_id": member.job_id, "kind": member.kind, "fidelity": member.fidelity},
-                                    now=now,
-                                )
-                        admissions.append((state, applied, member))
-                        admitted_ids.add(state.session_id)
-                    self._step_policy_backlog = retained
-                    if len(self._step_tasks) + len(admissions) < admission_limit:
-                        for state in self._ready_sessions(now):
-                            if len(self._step_tasks) + len(admissions) >= admission_limit:
-                                break
-                            with state.lock:
-                                if state.session_id in self._step_tasks or state.session_id in admitted_ids:
-                                    continue
-                                state.in_flight = True
-                                applied = {key: True for key in state.controls}
-                                member = _PolicyBatchMember(
-                                    job_id=state.motivation_job_id,
-                                    kind=state.motivation_kind,
-                                    fidelity=state.motivation_fidelity,
-                                    ready_at=state.ready_since,
-                                )
-                            admissions.append((state, applied, member))
-                            admitted_ids.add(state.session_id)
+                    admissions.extend(self._select_step_admissions_locked(now))
                     suspend_candidate = None
                     if not admissions and not self._step_tasks:
                         for state in self._sessions.values():
                             with state.lock:
                                 can_park = (
                                     state.active
+                                    # Only sessions holding retained step
+                                    # state can park; a failed park is not
+                                    # retried, so this loop cannot spin.
+                                    and state.session_id in runtime._owners
+                                    and state.session_id not in self._step_unparkable
                                     and not state.controls
                                     and not state.motivation_one_shot
                                     and not state.in_flight
@@ -2010,14 +2001,89 @@ class ABotWorldLiveKitService:
                         runtime.park_session(suspend_candidate.session_id)
                         suspend_candidate.pipeline_session.lifecycle = ABotWorldSessionLifecycle.SUSPENDED
                     except Exception:
+                        self._step_unparkable.add(suspend_candidate.session_id)
                         logger.exception("Failed to park ABot step session %s", suspend_candidate.session_id)
                     continue
-                for state, applied, member in admissions:
-                    self._admit_step_task(runtime, state, applied, member)
+                for state, applied, member, urgent, urgent_since in admissions:
+                    self._admit_step_task(runtime, state, applied, member, urgent=urgent, urgent_since=urgent_since)
                 if self._step_tasks:
                     self._advance_step_wave(runtime)
         finally:
             self._abandon_step_tasks(runtime)
+
+    def _step_intent_urgency(self, state: _ABotWorldLiveKitSession, applied: Mapping[str, bool]) -> tuple[bool, float]:
+        """A task is urgent when it carries controls the session has not yet been admitted with."""
+        previous = self._step_last_controls.get(state.session_id)
+        urgent = previous is not None and frozenset(applied) != previous
+        return urgent, (state.controls_changed_at if urgent else 0.0)
+
+    def _select_step_admissions_locked(
+        self, now: float
+    ) -> list[tuple[_ABotWorldLiveKitSession, dict[str, bool], _PolicyBatchMember, bool, float]]:
+        """Choose which waiting chunks become latent-step tasks this iteration.
+
+        Candidates are the oldest queued policy lease of every session without
+        a task, then locally ready sessions. With ``step_preempt_urgent``,
+        intent changes are admitted first (oldest change first) and may use
+        ``step_urgent_reserve`` extra slots; other candidates keep FIFO /
+        deadline order and only use the base ``step_max_batch_size`` slots.
+        """
+        base_limit = max(1, int(self.step_max_batch_size))
+        urgent_limit = base_limit + (self.step_urgent_reserve if self.step_preempt_urgent else 0)
+        # (urgent, since, order, backlog_entry | None, state)
+        candidates: list[tuple[bool, float, int, tuple | None, _ABotWorldLiveKitSession]] = []
+        heads: set[str] = set()
+        for entry in self._step_policy_backlog:
+            state = entry[0]
+            if state.session_id in self._step_tasks or state.session_id in heads:
+                continue
+            heads.add(state.session_id)
+            urgent, since = self._step_intent_urgency(state, entry[1])
+            candidates.append((urgent, since, len(candidates), entry, state))
+        for state in self._ready_sessions(now):
+            if state.session_id in self._step_tasks or state.session_id in heads:
+                continue
+            with state.lock:
+                applied = {key: True for key in state.controls}
+            urgent, since = self._step_intent_urgency(state, applied)
+            candidates.append((urgent, since, len(candidates), None, state))
+        if self.step_preempt_urgent:
+            candidates.sort(key=lambda item: (not item[0], item[1] if item[0] else 0.0, item[2]))
+        admissions = []
+        consumed: set[int] = set()
+        for urgent, since, _, entry, state in candidates:
+            active = len(self._step_tasks) + len(admissions)
+            if active >= (urgent_limit if urgent and self.step_preempt_urgent else base_limit):
+                continue
+            with state.lock:
+                if entry is not None:
+                    consumed.add(id(entry))
+                    _, applied, member, activate_later = entry
+                    if not state.active:
+                        state.in_flight = False
+                        continue
+                    if activate_later:
+                        self._activate_policy_state(
+                            state,
+                            applied,
+                            {"job_id": member.job_id, "kind": member.kind, "fidelity": member.fidelity},
+                            now=now,
+                        )
+                else:
+                    state.in_flight = True
+                    applied = {key: True for key in state.controls}
+                    member = _PolicyBatchMember(
+                        job_id=state.motivation_job_id,
+                        kind=state.motivation_kind,
+                        fidelity=state.motivation_fidelity,
+                        ready_at=state.ready_since,
+                    )
+            if urgent and active >= base_limit:
+                self._step_urgent_admissions += 1
+            admissions.append((state, applied, member, urgent and self.step_preempt_urgent, since))
+        if consumed:
+            self._step_policy_backlog = [entry for entry in self._step_policy_backlog if id(entry) not in consumed]
+        return admissions
 
     def _expire_idle_controls_locked(self, now: float) -> None:
         for state in self._sessions.values():
@@ -2033,6 +2099,9 @@ class ABotWorldLiveKitService:
         state: _ABotWorldLiveKitSession,
         applied: dict[str, bool],
         member: _PolicyBatchMember,
+        *,
+        urgent: bool = False,
+        urgent_since: float = 0.0,
     ) -> None:
         selected_at = time.monotonic()
         trace = self._new_dispatch_session_trace(state, applied, selected_at=selected_at, member=member)
@@ -2064,22 +2133,36 @@ class ABotWorldLiveKitService:
             logger.exception("ABot step admission failed for session %s", state.session_id)
             self._fail_step_sessions([state], exc)
             return
-        previous = self._step_last_controls.get(state.session_id)
-        urgent = previous is not None and frozenset(applied) != previous
-        self._step_tasks[state.session_id] = _StepLaneTask(state, applied, member, trace, selected_at, urgent)
+        # Urgency compares against the last *admitted* controls, so the next
+        # chunk with unchanged controls is ordinary again.
+        self._step_last_controls[state.session_id] = frozenset(applied)
+        if state.pipeline_session.lifecycle == ABotWorldSessionLifecycle.SUSPENDED:
+            state.pipeline_session.lifecycle = ABotWorldSessionLifecycle.ACTIVE
+        self._step_tasks[state.session_id] = _StepLaneTask(
+            state, applied, member, trace, selected_at, urgent, urgent_since=urgent_since
+        )
 
     def _advance_step_wave(self, runtime: Any) -> None:
         now = time.monotonic()
-        ordered = sorted(
-            self._step_tasks.values(),
-            key=lambda task: (not task.urgent, self._session_deadline(task.state, now), task.selected_at),
-        )
-        if not ordered:
-            return
-        preemptive = self.step_preempt_urgent and ordered[0].urgent
-        candidates = [task for task in ordered if task.urgent] if preemptive else ordered
+        if self.step_preempt_urgent:
+            # Urgent tasks lead (oldest intent change first); ordinary tasks
+            # then fill the remaining rows instead of idling, so priority
+            # costs no batching unless rows are actually exhausted.
+            def order(task: _StepLaneTask) -> tuple:
+                return (
+                    not task.urgent,
+                    task.urgent_since if task.urgent else self._session_deadline(task.state, now),
+                    task.selected_at,
+                )
+        else:
+
+            def order(task: _StepLaneTask) -> tuple:
+                return (self._session_deadline(task.state, now), task.selected_at)
+
         requests = runtime._requests
-        available = [task for task in candidates if task.state.session_id in requests]
+        available = sorted(
+            (task for task in self._step_tasks.values() if task.state.session_id in requests), key=order
+        )
         if not available:
             return
         head_key = runtime._compatible(requests[available[0].state.session_id])
@@ -2094,6 +2177,9 @@ class ABotWorldLiveKitService:
             rows += task_rows
         if not wave:
             return
+        # A preemptive wave is one where an urgent task leads and some other
+        # admitted task is paused at its step boundary.
+        preemptive = bool(wave[0].urgent and len(wave) < len(available))
         started = time.monotonic()
         started_wall_time = time.time()
         for task in wave:
@@ -2142,6 +2228,7 @@ class ABotWorldLiveKitService:
             task.physical_rows += rows
         self._step_waves += 1
         self._step_preemptive_waves += int(preemptive)
+        self._step_urgent_led_waves += int(wave[0].urgent)
         self._step_rows += rows
         self._emit_dispatch_trace(
             selected_at=started,
@@ -2215,7 +2302,6 @@ class ABotWorldLiveKitService:
             )
             self._finish_dispatch_session_trace(task.trace, state, frame_count, compatibility_key=compatibility_key)
         self._clear_executed_policy_job(state, task.member.job_id)
-        self._step_last_controls[state.session_id] = frozenset(task.controls)
         with self._scheduler_condition:
             with state.lock:
                 state.in_flight = False

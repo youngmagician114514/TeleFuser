@@ -84,7 +84,10 @@ def test_step_lane_generates_ordered_chunks_and_releases_sessions():
 
 
 def test_changed_controls_preempt_other_tasks_at_step_boundaries():
-    service = _service()
+    # One ordinary slot plus one urgent-only reserve slot: an intent change is
+    # admitted while the other session holds the ordinary slot, then leads
+    # every wave while that session pauses at its step boundary.
+    service = _service(step_max_batch_size=1, step_urgent_reserve=1)
     service.start()
     try:
         for session_id in ("steady", "turning"):
@@ -92,7 +95,7 @@ def test_changed_controls_preempt_other_tasks_at_step_boundaries():
             service.push_chunk(session_id, {"type": "control_state", "controls": ["W"]})
         for session_id in ("steady", "turning"):
             _next_chunk(service, session_id)
-        before = service._step_preemptive_waves
+        assert service._step_urgent_led_waves == 0  # unchanged controls are never urgent
         service.push_chunk("turning", {"type": "control_state", "controls": ["D"]})
         deadline = time.monotonic() + 60
         answer = None
@@ -101,8 +104,39 @@ def test_changed_controls_preempt_other_tasks_at_step_boundaries():
             if payload["controls"] == ["D"]:
                 answer = payload
         assert answer is not None and answer["scheduler"]["urgent"] is True
-        assert service._step_preemptive_waves > before
+        assert service._step_urgent_led_waves >= 5  # four denoise steps plus refresh
+        assert service._step_urgent_admissions + service._step_preemptive_waves > 0
+        # The next chunk with unchanged controls is ordinary again.
+        follow = _next_chunk(service, "turning")
+        assert follow["controls"] == ["D"] and follow["scheduler"]["urgent"] is False
     finally:
+        service.stop(close_pipeline=False)
+
+
+def test_urgent_admission_jumps_ordinary_backlog():
+    service = _service(step_max_batch_size=1, step_urgent_reserve=0)
+    service._scheduler_paused = True  # keep the lane idle; drive the selector directly
+    try:
+        states = {}
+        for session_id in ("a", "b", "c"):
+            service.create_session({"session_id": session_id})
+            states[session_id] = service._session(session_id)
+        now = time.monotonic()
+        with service._scheduler_condition:
+            for session_id, state in states.items():
+                service._step_last_controls[session_id] = frozenset({"W"})
+                with state.lock:
+                    state.controls = {"D"} if session_id == "c" else {"W"}
+                    state.controls_changed_at = now
+                    state.ready_since = now - (1.0 if session_id != "c" else 0.0)
+            admitted = service._select_step_admissions_locked(now)
+        # c changed its intent, so it takes the only slot ahead of a and b.
+        assert [item[0].session_id for item in admitted] == ["c"] and admitted[0][3] is True
+        for item in admitted:
+            with item[0].lock:
+                item[0].in_flight = False
+    finally:
+        service._scheduler_paused = False
         service.stop(close_pipeline=False)
 
 
