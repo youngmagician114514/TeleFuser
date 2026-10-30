@@ -20,6 +20,10 @@ class PhasePoolTask:
     deadline: float
     rows: int = 3
     payload: Any = None
+    # Fast-lane routing: a new session's first chunk or an intent change.
+    # ``ready_at`` orders urgent tasks FIFO (release time of the Job).
+    urgent: bool = False
+    ready_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,16 @@ class SharedPhaseQueue:
     ranks: tuple[int, ...]
     pending: dict[str, PhasePoolTask] = field(default_factory=dict)
     active: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Fast/batch lanes. Empty ``fast_ranks`` keeps the original behaviour.
+    # Urgent tasks are served FIFO on fast ranks, at most ``fast_rows`` rows
+    # of urgent work per fast rank (3 = one chunk, no batching). A fast rank
+    # takes ordinary work only while it has no urgent task and none is
+    # waiting; urgent tasks spill to batch ranks after ``urgent_spill_seconds``.
+    fast_ranks: frozenset[int] = frozenset()
+    fast_rows: int = 3
+    urgent_spill_seconds: float | None = None
+    urgent_active: dict[str, int] = field(default_factory=dict)
+    lane_counts: dict[str, int] = field(default_factory=dict)
 
     def submit(self, task: PhasePoolTask) -> None:
         if task.session_id in self.pending or task.session_id in self.active:
@@ -62,6 +76,75 @@ class SharedPhaseQueue:
         if self.active[session_id][0] != rank:
             raise RuntimeError("A phase completion came from a different execution worker")
         del self.active[session_id]
+        self.urgent_active.pop(session_id, None)
+
+    def _count(self, key: str) -> None:
+        self.lane_counts[key] = self.lane_counts.get(key, 0) + 1
+
+    def _activate(self, task: PhasePoolTask, rank: int, reserve: Callable[[PhasePoolTask, int], None]) -> None:
+        reserve(task, rank)
+        del self.pending[task.session_id]
+        self.active[task.session_id] = (rank, task.rows)
+        if task.urgent:
+            self.urgent_active[task.session_id] = rank
+
+    def _dispatch_urgent(
+        self,
+        loads: Mapping[int, Any],
+        *,
+        now: float,
+        state_cost: Callable[[PhasePoolTask, int], PhaseStateCost | None],
+        reserve: Callable[[PhasePoolTask, int], None],
+    ) -> list[PhasePoolDispatch]:
+        """Serve urgent tasks FIFO on fast ranks; spill an aged head to batch ranks."""
+        result = []
+        for task in sorted(
+            (item for item in self.pending.values() if item.urgent), key=lambda item: (item.ready_at, item.job_id)
+        ):
+            best = None
+            for rank in sorted(self.fast_ranks):
+                load = loads[rank]
+                urgent_rows = sum(
+                    self.active[sid][1] for sid, owner in self.urgent_active.items() if owner == rank
+                )
+                occupied = sum(rows for worker, rows in self.active.values() if worker == rank)
+                if urgent_rows + task.rows > self.fast_rows or occupied + task.rows > load.slots:
+                    continue
+                copy = state_cost(task, rank)
+                if copy is None:
+                    continue
+                order = (urgent_rows, copy.seconds, load.outstanding_seconds, rank)
+                if best is None or order < best[0]:
+                    best = (order, rank)
+            if best is None:
+                aged = self.urgent_spill_seconds is not None and now - task.ready_at >= self.urgent_spill_seconds
+                if not aged:
+                    # FIFO: a later urgent task never overtakes the waiting head.
+                    break
+                for rank in self.ranks:
+                    if rank in self.fast_ranks:
+                        continue
+                    load = loads[rank]
+                    occupied = sum(rows for worker, rows in self.active.values() if worker == rank)
+                    copy = state_cost(task, rank)
+                    if occupied + task.rows > load.slots or copy is None:
+                        continue
+                    order = (load.outstanding_seconds + copy.seconds, rank)
+                    if best is None or order < best[0]:
+                        best = (order, rank)
+                if best is None:
+                    break
+                self._count("urgent_spilled_to_batch")
+            else:
+                self._count("urgent_on_fast")
+            rank = best[1]
+            load = loads[rank]
+            seconds = task.steps * load.seconds(self.phase, task.window, task.rows)
+            self._activate(task, rank, reserve)
+            load.outstanding_seconds += seconds
+            load.queued_jobs += 1
+            result.append(PhasePoolDispatch(rank, (task,), seconds))
+        return result
 
     def dispatch(
         self,
@@ -72,9 +155,17 @@ class SharedPhaseQueue:
         reserve: Callable[[PhasePoolTask, int], None],
     ) -> list[PhasePoolDispatch]:
         result = []
+        lanes = bool(self.fast_ranks)
+        if lanes:
+            result.extend(self._dispatch_urgent(loads, now=now, state_cost=state_cost, reserve=reserve))
         while self.pending:
             best = None
+            urgent_waiting = lanes and any(task.urgent for task in self.pending.values())
             for rank in self.ranks:
+                if rank in self.fast_ranks and (urgent_waiting or rank in self.urgent_active.values()):
+                    # A fast rank flows to batch work only while no urgent
+                    # task is waiting for it or running on it.
+                    continue
                 load = loads[rank]
                 occupied = sum(rows for worker, rows in self.active.values() if worker == rank)
                 available = load.slots - occupied
@@ -82,6 +173,8 @@ class SharedPhaseQueue:
                     continue
                 feasible = []
                 for task in self.pending.values():
+                    if lanes and task.urgent:
+                        continue
                     copy = state_cost(task, rank)
                     if copy is not None:
                         feasible.append((task, copy))
@@ -110,16 +203,30 @@ class SharedPhaseQueue:
             if best is None:
                 break
             choice = best[1]
+            if lanes:
+                self._count("ordinary_on_fast" if choice.rank in self.fast_ranks else "ordinary_on_batch")
             for task in choice.tasks:
-                reserve(task, choice.rank)
-                del self.pending[task.session_id]
-                self.active[task.session_id] = (choice.rank, task.rows)
+                self._activate(task, choice.rank, reserve)
             # Reserve before evaluating another worker/candidate. All queue
             # predictions share the same physical timeline and credit count.
             loads[choice.rank].outstanding_seconds += choice.predicted_seconds
             loads[choice.rank].queued_jobs += len(choice.tasks)
             result.append(choice)
         return result
+
+
+def select_fast_ranks(denoise_ranks: tuple[int, ...], count: int) -> frozenset[int]:
+    """Use the highest-numbered denoise ranks as fast lanes; keep at least one batch rank."""
+    if count <= 0:
+        return frozenset()
+    if count >= len(denoise_ranks):
+        raise ValueError("Fast lanes require at least one remaining batch denoise rank")
+    return frozenset(sorted(denoise_ranks)[-count:])
+
+
+def is_urgent_job(job: Any, chunk_start: int) -> bool:
+    """A session's first action chunk, or an action that changes its intent."""
+    return job.kind == "action" and (chunk_start == 0 or bool(getattr(job, "state_changed", False)))
 
 
 def state_copy_seconds(

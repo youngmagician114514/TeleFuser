@@ -20,9 +20,12 @@ from multiprocessing.connection import Client
 from pathlib import Path
 from typing import Any
 
+from tools.validation.abot_response_metrics import SessionResponseLog, compute_response_metrics
 from tools.validation.augment_abot_cpr_quality import collect_producer_metrics
 from tools.validation.benchmark_abot_livekit_burst import load_scenario
 from tools.validation.replay_abot_latent_step_trace import build_events
+
+from telefuser.service.livekit.phase_pool import is_urgent_job, select_fast_ranks
 
 
 class PhaseReplayCoordinator:
@@ -41,8 +44,18 @@ class PhaseReplayCoordinator:
         self.ready, self.creating, self.closing = set(), set(), {}
         self.admission, self.completed_parts = {}, {}
         self.pending_outputs = Counter()
-        self.denoise_queue = SharedPhaseQueue("denoise", partition.denoise_ranks)
+        self.fast_ranks = select_fast_ranks(partition.denoise_ranks, args.fast_ranks)
+        self.denoise_queue = SharedPhaseQueue(
+            "denoise",
+            partition.denoise_ranks,
+            fast_ranks=self.fast_ranks,
+            fast_rows=args.fast_rows,
+            urgent_spill_seconds=args.urgent_spill_seconds,
+        )
         self.refresh_queue = SharedPhaseQueue("refresh", partition.refresh_ranks)
+        # Response-metric logs (abot_response_metrics definitions).
+        self.response_logs: dict[str, Any] = {}
+        self.last_controls: dict[str, tuple[str, ...]] = {}
         self.decode_owners, self.state_reservations, self.pending_state = {}, {}, {}
         self.copy_reservations = {}
         self.evicting = set()
@@ -71,6 +84,15 @@ class PhaseReplayCoordinator:
             self.source_index += 1
             self.max_event_lag = max(self.max_event_lag, now - event.at)
             sid = event.session_id
+            if event.kind == "arrival":
+                self.response_logs[sid] = SessionResponseLog(arrival=event.at)
+            elif event.kind == "departure" and sid in self.response_logs:
+                self.response_logs[sid].departure = event.at
+            elif event.kind == "control" and event.controls and sid in self.response_logs:
+                controls = tuple(sorted(event.controls))
+                if sid in self.last_controls and controls != self.last_controls[sid]:
+                    self.response_logs[sid].changes.append(event.at)
+                self.last_controls[sid] = controls
             if event.kind == "arrival":
                 self.states[sid] = SessionSchedulingState(
                     session_id=sid,
@@ -190,6 +212,8 @@ class PhaseReplayCoordinator:
                     "actions": {key.removeprefix("Key"): True for key in job.controls},
                     "slack_seconds": active["deadline"] - self.now(),
                     "seed": self.scenario.seed + self.session_numbers[sid],
+                    "urgent": bool(active.get("urgent")),
+                    "ready_at": float(active.get("ready_at", 0.0)),
                 },
             },
         )
@@ -223,6 +247,9 @@ class PhaseReplayCoordinator:
                             "job_id": job.job_id,
                             "job": job,
                             "denoise_seconds": dispatch.predicted_seconds / len(dispatch.tasks),
+                            "urgent": task.urgent,
+                            "ready_at": task.ready_at,
+                            "chunk_start": self.chunk_starts[sid],
                         }
                         self.completed_parts[job.job_id] = {"active": self.active[sid]}
                         self.pending_outputs[sid] += 1
@@ -326,6 +353,8 @@ class PhaseReplayCoordinator:
                     fidelity.denoise_steps,
                     now + choice.slack_seconds,
                     payload=(choice, job),
+                    urgent=is_urgent_job(job, self.chunk_starts[sid]),
+                    ready_at=job.created_at,
                 )
             )
         self._dispatch_pools(now)
@@ -455,6 +484,9 @@ class PhaseReplayCoordinator:
         frames = parts["decoded"]["frames"]
         job = active["job"]
         decoded_at = parts["decoded"]["at"]
+        log = self.response_logs.get(sid)
+        if log is not None:
+            log.generated.append((job.created_at, decoded_at, frames))
         self.dispatch.write(
             json.dumps(
                 {
@@ -474,6 +506,13 @@ class PhaseReplayCoordinator:
                             "fidelity": choice.fidelity,
                             "queue_wait_seconds": max(0.0, active["started"] - job.created_at),
                             "output_gate_enabled": 0,
+                            "job_id": job.job_id,
+                            "job_released_seconds": job.created_at,
+                            "dispatched_seconds": active["started"],
+                            "denoise_rank": choice.denoise_rank,
+                            "urgent": bool(active.get("urgent")),
+                            "state_changed": bool(getattr(job, "state_changed", False)),
+                            "chunk_start": active.get("chunk_start"),
                         }
                     ],
                 }
@@ -500,6 +539,13 @@ class PhaseReplayCoordinator:
             "partition": asdict(self.partition),
             "counts": dict(self.counts),
             "producer": producer,
+            "response": compute_response_metrics(self.response_logs, warmup_seconds=self.args.metric_warmup),
+            "fast_lanes": {
+                "fast_ranks": sorted(self.fast_ranks),
+                "fast_rows": self.args.fast_rows,
+                "urgent_spill_seconds": self.args.urgent_spill_seconds,
+                "lane_counts": dict(self.denoise_queue.lane_counts),
+            },
             "profile_job_counts": dict(self.profile_counts),
             "per_rank_physical_batch_histogram": dict(self.batch_histogram),
             "phase_transfer_bytes": dict(self.transfer_bytes),
@@ -682,7 +728,12 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
         for worker_rank in loads:
             role = "denoise" if worker_rank in partition.denoise_ranks else "refresh"
             loads[worker_rank].role = role
-            server.send(worker_rank, {"command": "configure", "role": role, "pool_scheduling": True})
+            fast = worker_rank in select_fast_ranks(partition.denoise_ranks, args.fast_ranks)
+            server.send(
+                worker_rank,
+                {"command": "configure", "role": role, "pool_scheduling": True, "fast_lane": fast},
+            )
+        print(f"Fast lanes: {sorted(select_fast_ranks(partition.denoise_ranks, args.fast_ranks))}", flush=True)
         PhaseReplayCoordinator(args, scenario, events, plan, server, loads, planner, partition).run()
         stopped = set()
         while len(stopped) < len(loads):
@@ -714,7 +765,18 @@ def main() -> None:
     parser.add_argument("--lambda-quality", type=float, default=2.0)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fast-ranks", type=int, default=0, help="Denoise ranks used as FIFO fast lanes (0: off)")
+    parser.add_argument("--fast-rows", type=int, default=3, help="Urgent latent rows per fast rank (3: one chunk)")
+    parser.add_argument(
+        "--urgent-spill-seconds",
+        type=float,
+        default=None,
+        help="Spill an urgent head to batch ranks after waiting this long for a fast lane (default: never)",
+    )
+    parser.add_argument("--metric-warmup", type=float, default=0.0, help="Exclude earlier changes from A2F metrics")
     args = parser.parse_args()
+    if args.fast_ranks < 0 or args.fast_rows < 3 or args.fast_rows % 3:
+        parser.error("--fast-ranks must be >= 0 and --fast-rows a positive multiple of 3")
     if args.latent_slots < 3 or args.pending_slots < 2 or args.collection_window <= 0:
         parser.error("Use >=3 latent slots, >=2 FIFO pending slots and a positive input window")
     if args.duration is not None and args.duration <= 0:

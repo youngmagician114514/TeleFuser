@@ -194,6 +194,9 @@ class ABotPhaseWorker:
         self._pending_events: deque[tuple[Any, Any, dict[str, Any]]] = deque()
         self._stopping = threading.Event()
         self.pool_scheduling = False
+        # Fast-lane worker: while any urgent Job is active, each physical step
+        # advances only urgent rows; ordinary rows pause at the step boundary.
+        self.fast_lane = False
         self._decode_states: dict[str, Any] = {}
         self._decode_next: dict[str, int] = {}
         self._decode_waiting: dict[str, dict[int, tuple[dict, torch.Tensor]]] = {}
@@ -359,6 +362,7 @@ class ABotPhaseWorker:
         if kind == "configure":
             self.load.role = command["role"]
             self.pool_scheduling = command.get("pool_scheduling", False)
+            self.fast_lane = bool(command.get("fast_lane", False))
         elif kind == "create":
             from PIL import Image
 
@@ -502,7 +506,7 @@ class ABotPhaseWorker:
                 # arrivals before enqueueing the next step on this stream.
                 compute_pending = any(start is not None for start, _, _ in self._pending_events)
                 selected = (
-                    select_phase_batch(self.runtime, self._metadata, self.load)
+                    select_phase_batch(self.runtime, self._metadata, self.load, urgent_only=self.fast_lane)
                     if running and not compute_pending
                     else ()
                 )

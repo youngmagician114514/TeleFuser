@@ -229,15 +229,31 @@ class ABotPhasePlanner:
         return best[1] if best else None
 
 
-def select_phase_batch(runtime: Any, metadata: Mapping[str, dict[str, Any]], load: PhaseWorkerLoad) -> tuple[str, ...]:
+def select_phase_batch(
+    runtime: Any,
+    metadata: Mapping[str, dict[str, Any]],
+    load: PhaseWorkerLoad,
+    *,
+    urgent_only: bool = False,
+) -> tuple[str, ...]:
     """Replan one physical step against a feasible serial clearing schedule.
 
     A dependency group holds sibling latent-step rows, not a reservation for
     an entire Job. Different diffusion steps and W remain batch-compatible.
+    With ``urgent_only`` (a fast-lane worker), urgent Jobs are planned alone
+    whenever one is active; ordinary rows wait at the step boundary.
     """
     tasks = {sid: task for sid, task in runtime._requests.items() if sid in metadata}
     if not tasks:
         return ()
+    if urgent_only:
+        urgent = {sid: task for sid, task in tasks.items() if metadata[sid].get("urgent")}
+        if urgent:
+            # FIFO among urgent Jobs: the oldest release leads and only
+            # compatible urgent peers may join it.
+            head = min(urgent, key=lambda sid: (metadata[sid].get("ready_at", 0.0), sid))
+            key = urgent[head].latent_batch_key()
+            tasks = {sid: task for sid, task in urgent.items() if task.latent_batch_key() == key}
     groups = [
         PhaseStepGroup(
             sid,

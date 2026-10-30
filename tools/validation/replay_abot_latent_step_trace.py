@@ -37,7 +37,7 @@ class ReplayEvent:
 
 
 def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], dict[str, Any]]:
-    """Project the client's seeded heartbeat stream onto shared release phases."""
+    """Project seeded or recorded client controls onto the same release phases."""
     trace = load_explicit_lifecycle_trace(scenario)
     control = scenario.session.control
     if window <= 0 or control.idle_probability:
@@ -45,6 +45,7 @@ def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], 
     lifecycles = defaultdict(list)
     for event in trace.events:
         lifecycles[event.trace_session_id].append(event)
+    recorded = _recorded_controls(scenario, lifecycles)
     events = []
     raw_count = action_count = 0
     for index, (session_id, lifecycle) in enumerate(lifecycles.items()):
@@ -58,6 +59,7 @@ def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], 
                 ReplayEvent(departure.offset_seconds, "departure", session_id),
             ]
         )
+        controls_for_session = []
         enabled = bool(arrival.input_enabled)
         next_heartbeat = arrival.offset_seconds
         changes = iter(lifecycle[1:-1])
@@ -65,7 +67,7 @@ def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], 
         sent = False
         phases = {}
         next_release = -math.inf
-        while next_heartbeat < departure.offset_seconds or change is not None:
+        while recorded is None and (next_heartbeat < departure.offset_seconds or change is not None):
             if change is not None and change.offset_seconds <= next_heartbeat:
                 at = change.offset_seconds
                 enabled = bool(change.input_enabled)
@@ -85,7 +87,12 @@ def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], 
                 next_heartbeat += max(
                     0.01, control.interval_seconds + rng.uniform(-control.jitter_seconds, control.jitter_seconds)
                 )
-            events.append(ReplayEvent(at, "control", session_id, tuple(controls)))
+            controls_for_session.append(ReplayEvent(at, "control", session_id, tuple(controls)))
+        if recorded is not None:
+            controls_for_session = recorded[session_id]
+        for event in controls_for_session:
+            at, controls = event.at, event.controls
+            events.append(event)
             raw_count += 1
             boundary = (math.floor(at / window) + 1) * window
             if controls:
@@ -112,12 +119,52 @@ def build_events(scenario: Scenario, window: float) -> tuple[list[ReplayEvent], 
         "raw_control_messages": raw_count,
         "phase_action_releases": action_count,
         "collection_window_seconds": window,
-        "control_interval_seconds": control.interval_seconds,
-        "control_jitter_seconds": control.jitter_seconds,
+        "control_interval_seconds": control.interval_seconds if recorded is None else None,
+        "control_jitter_seconds": control.jitter_seconds if recorded is None else None,
         "phase_origin_seconds": 0.0,
         "minimum_release_interval_seconds": window,
-        "input_source": "seeded client controls at declared lifecycle times; excludes network timing jitter",
+        "input_source": (
+            "recorded client control timestamps and states; excludes network timing jitter"
+            if recorded is not None
+            else "seeded client controls at declared lifecycle times; excludes network timing jitter"
+        ),
     }
+
+
+def _recorded_controls(scenario: Scenario, lifecycles: dict[str, list]) -> dict[str, list[ReplayEvent]] | None:
+    """Read optional explicit inputs without inferring Jobs or adding heartbeats."""
+    raw = scenario.raw.get("control_trace")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.get("kind") != "explicit_control_state_v1":
+        raise ValueError("control_trace.kind must be explicit_control_state_v1")
+    if not isinstance(raw.get("events"), list):
+        raise ValueError("control_trace.events must be a list")
+    result = {sid: [] for sid in lifecycles}
+    previous = (-1.0, -1)
+    allowed = {f"Key{key}" for key in "WASDIJKL"}
+    for item in raw["events"]:
+        if not isinstance(item, dict):
+            raise ValueError("Each control event must be an object")
+        at, sequence = item.get("offset_seconds"), item.get("sequence")
+        sid, controls = item.get("trace_session_id"), item.get("controls")
+        if isinstance(at, bool) or not isinstance(at, int | float) or not math.isfinite(at):
+            raise ValueError("Control offset must be finite and numeric")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise ValueError("Control sequence must be a nonnegative integer")
+        if (at, sequence) <= previous:
+            raise ValueError("Control events must be ordered by (offset_seconds, sequence)")
+        previous = (at, sequence)
+        if not isinstance(sid, str) or sid not in lifecycles:
+            raise ValueError("Control event references an unknown session")
+        if not lifecycles[sid][0].offset_seconds <= at <= lifecycles[sid][-1].offset_seconds:
+            raise ValueError("Control event is outside its session lifetime")
+        if not isinstance(controls, list) or any(not isinstance(key, str) or key not in allowed for key in controls):
+            raise ValueError("Controls must be a list of supported KeyW/KeyA/etc. names")
+        if len(controls) != len(set(controls)):
+            raise ValueError("Controls cannot contain duplicate keys")
+        result[sid].append(ReplayEvent(float(at), "control", sid, tuple(controls)))
+    return result
 
 
 def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEvent], plan: dict[str, Any]) -> None:
@@ -265,9 +312,7 @@ def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEven
                 "handoff_latent_bytes": driver.phase_transfer.logical_latent_bytes if driver.phase_transfer else 0,
                 "handoff_clean_kv_bytes": driver.phase_transfer.logical_kv_bytes if driver.phase_transfer else 0,
                 "execution": "parallel phase batches with a world-wave completion boundary",
-            }
-            if driver is not None
-            else None,
+            } if driver is not None else None,
             "latent_slots_per_rank": args.latent_slots,
             "pending_action_slots": args.pending_slots,
             "idle_enabled": True,
@@ -305,9 +350,7 @@ def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEven
         pipeline.denoise_stage.model_runtime_config.attention_config = attention
         pipeline.denoise_stage.dit.set_attention_config(attention)
         driver = pipeline.create_continuous_runtime(
-            max_batch_size=args.latent_slots,
-            granularity="latent_step",
-            backend=args.backend,
+            max_batch_size=args.latent_slots, granularity="latent_step", backend=args.backend,
             refresh_ranks=args.refresh_ranks,
         )
         with Image.open(scenario.session.image_path) as source:
@@ -321,8 +364,7 @@ def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEven
             # world-sized cohort on one refresh GPU before memory budgeting.
             calibration_ranks = (
                 min(len(driver.denoise_ranks), len(driver.refresh_ranks))
-                if driver.refresh_ranks
-                else dist.get_world_size()
+                if driver.refresh_ranks else dist.get_world_size()
             )
             sample_count = max(1, calibration_ranks * args.latent_slots // 3)
             windows = sorted({fidelity.local_attn_size for fidelity in policy.fidelities.values()}, reverse=True)
@@ -397,9 +439,7 @@ def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEven
             # large allocator segments once; dispatch never clears the cache.
             torch.cuda.empty_cache()
             driver = pipeline.create_continuous_runtime(
-                max_batch_size=args.latent_slots,
-                granularity="latent_step",
-                backend=args.backend,
+                max_batch_size=args.latent_slots, granularity="latent_step", backend=args.backend,
                 refresh_ranks=args.refresh_ranks,
             )
             calibration["scratch_state_released_before_trace"] = True
@@ -540,17 +580,13 @@ def replay(args: argparse.Namespace, scenario: Scenario, events: list[ReplayEven
                             "planner_objective": decision.objective if policy is not None else None,
                             "owners": {key: driver._owners[key] for key in driver.last_windows},
                             "refresh_owners": {key: driver._refresh_owners[key] for key in driver.last_windows}
-                            if driver.refresh_ranks
-                            else {},
-                            "phase_items": dict(
-                                Counter("refresh" if key.refreshing else "denoise" for key in driver.last_tasks)
-                            ),
+                            if driver.refresh_ranks else {},
+                            "phase_items": dict(Counter("refresh" if key.refreshing else "denoise"
+                                                        for key in driver.last_tasks)),
                             "phase_handoff_latent_bytes_cumulative": driver.phase_transfer.logical_latent_bytes
-                            if driver.phase_transfer
-                            else 0,
+                            if driver.phase_transfer else 0,
                             "phase_handoff_kv_bytes_cumulative": driver.phase_transfer.logical_kv_bytes
-                            if driver.phase_transfer
-                            else 0,
+                            if driver.phase_transfer else 0,
                             "admissions": {
                                 key: {
                                     "fidelity": choice.fidelity.name,
@@ -645,13 +681,8 @@ def main() -> None:
     parser.add_argument("--duration", type=float)
     parser.add_argument("--profile", type=Path, help="Enable per-Job S/W quality selection from this profile CSV")
     parser.add_argument("--lambda-quality", type=float, default=2.0)
-    parser.add_argument(
-        "--refresh-ranks",
-        type=int,
-        nargs="+",
-        default=(),
-        help="Reserve these logical GPU ranks for refresh; remaining ranks run denoise",
-    )
+    parser.add_argument("--refresh-ranks", type=int, nargs="+", default=(),
+                        help="Reserve these logical GPU ranks for refresh; remaining ranks run denoise")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.pending_slots < 2 or args.latent_slots < 1 or (args.duration is not None and args.duration <= 0):
