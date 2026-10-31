@@ -47,6 +47,9 @@ class PhaseReplayCoordinator:
             ("inflight_min_remaining_steps", 2),
             ("urgent_priority", False),
             ("resume_min_pause", 1.0),
+            ("lead_cap", None),
+            ("idle_continuation", False),
+            ("resident_conditioning", False),
         ):
             if not hasattr(args, name):
                 setattr(args, name, default)
@@ -80,6 +83,8 @@ class PhaseReplayCoordinator:
         self.evicting = set()
         self.transfer_rates = {}
         self.chunk_starts = Counter()
+        # Logical in-order 12 FPS playout end per session; lead = end - now.
+        self.playout_end: dict[str, float] = {}
         self.counts, self.profile_counts, self.batch_histogram = Counter(), Counter(), Counter()
         self.transfer_bytes, self.transfer_seconds = Counter(), Counter()
         self.session_numbers = {event.session_id: i for i, event in enumerate(e for e in events if e.kind == "arrival")}
@@ -94,6 +99,9 @@ class PhaseReplayCoordinator:
 
     def now(self) -> float:
         return time.monotonic() - self.started
+
+    def _lead(self, sid: str, now: float) -> float:
+        return max(0.0, self.playout_end.get(sid, now) - now)
 
     def _ingress(self, now: float, duration: float) -> None:
         from telefuser.service.livekit.motivation_scheduler import SessionSchedulingState
@@ -149,7 +157,12 @@ class PhaseReplayCoordinator:
                     state.defer_idle_until(now + self.args.collection_window)
                     state.release_idle_video(now=now)
                     self.counts["actions_released"] += 1
-                    if before == self.args.pending_slots:
+                    if self.args.lead_cap is not None:
+                        # Latest-wins: every pending action removed by this
+                        # release is superseded by newer controls.
+                        removed = before + 1 - state.pending_action_count
+                        self.counts["actions_superseded"] += max(0, removed)
+                    elif before == self.args.pending_slots:
                         self.counts["actions_dropped_pending_capacity"] += 1
         if now >= duration:
             for state in self.states.values():
@@ -387,6 +400,17 @@ class PhaseReplayCoordinator:
             job = state.ready_job(include_idle=True)
             if sid in self.owners and job is None:
                 continue
+            if (
+                self.args.lead_cap is not None
+                and job is not None
+                and sid in self.owners
+                and not is_urgent_job(job, self.chunk_starts[sid])
+                and self._lead(sid, now) > self.args.lead_cap
+            ):
+                # Enough video is already queued for playout: hold the head
+                # (newer controls replace it) instead of running further ahead.
+                self.denoise_queue.cancel(sid)
+                continue
             # Admission selects quality against the warm state owners. The
             # shared phase queue then compares workers including copy costs.
             started = time.monotonic()
@@ -547,6 +571,12 @@ class PhaseReplayCoordinator:
                 self.states[sid].record_generated_output(
                     active["job"], completed_at=now, output_seconds=frames / 12, quality=active["choice"].quality
                 )
+                self.playout_end[sid] = max(now, self.playout_end.get(sid, now)) + frames / 12
+                if self.args.idle_continuation and active["job"].kind == "idle":
+                    # Continuation video plays immediately; the lead cap, not a
+                    # held one-chunk prefetch, bounds how far idle work runs.
+                    self.states[sid].idle_video_remaining_seconds = 0.0
+                    self.states[sid].idle_video_held = False
                 self.pending_outputs[sid] -= 1
                 self.profile_counts[active["choice"].fidelity] += 1
                 self.counts[f"{active['job'].kind}_jobs_completed"] += 1
@@ -635,8 +665,10 @@ class PhaseReplayCoordinator:
             self.output / "dispatch-trace.jsonl",
             self.qualities,
             released_action_jobs=self.counts["actions_released"],
-            superseded_action_jobs=0,
-            effective_action_jobs=self.counts["actions_released"] - self.counts["actions_dropped_pending_capacity"],
+            superseded_action_jobs=self.counts["actions_superseded"],
+            effective_action_jobs=self.counts["actions_released"]
+            - self.counts["actions_dropped_pending_capacity"]
+            - self.counts["actions_superseded"],
         )
         value = {
             "status": status,
@@ -757,7 +789,7 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
         accept_thread.join()
     pipeline = get_pipeline(args.model_root, device_id=local_rank, pipeline_class=ABotWorldInteractivePipeline)
     pipeline.preload_models()
-    for stage in (pipeline.vae_stage, pipeline.text_encoding_stage):
+    for stage in () if args.resident_conditioning else (pipeline.vae_stage, pipeline.text_encoding_stage):
         stage.model_runtime_config = replace(
             stage.model_runtime_config,
             offload_config=replace(
@@ -915,14 +947,34 @@ def main() -> None:
         default=1.0,
         help="Empty-control seconds after which the next action is a resume (urgent)",
     )
+    parser.add_argument(
+        "--lead-cap",
+        type=float,
+        default=None,
+        help="Hold non-urgent Jobs while a session already has more than this many seconds queued for playout",
+    )
+    parser.add_argument(
+        "--idle-continuation",
+        action="store_true",
+        help="During a user pause, keep generating idle video (bounded by --lead-cap) instead of one held chunk",
+    )
+    parser.add_argument(
+        "--resident-conditioning",
+        action="store_true",
+        help="Keep VAE and T5 on the GPU like the LiveKit services (no CPU offload after calibration)",
+    )
     args = parser.parse_args()
+    if args.lead_cap is not None and args.lead_cap < 0:
+        parser.error("--lead-cap must be non-negative")
+    if args.idle_continuation and args.lead_cap is None:
+        parser.error("--idle-continuation requires --lead-cap")
     if args.fast_ranks < 0 or args.fast_rows < 3 or args.fast_rows % 3:
         parser.error("--fast-ranks must be >= 0 and --fast-rows a positive multiple of 3")
     if args.urgent_priority and args.fast_ranks:
         parser.error("--urgent-priority replaces dedicated --fast-ranks; use one of them")
     if args.inflight_min_remaining_steps < 0:
         parser.error("--inflight-min-remaining-steps must be non-negative")
-    if args.latent_slots < 3 or args.pending_slots < 2 or args.collection_window <= 0:
+    if args.latent_slots < 3 or args.pending_slots < (1 if args.lead_cap is not None else 2) or args.collection_window <= 0:
         parser.error("Use >=3 latent slots, >=2 FIFO pending slots and a positive input window")
     if args.duration is not None and args.duration <= 0:
         parser.error("Duration must be positive")
