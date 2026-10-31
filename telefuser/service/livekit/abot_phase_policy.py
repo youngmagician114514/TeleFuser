@@ -97,6 +97,7 @@ class ABotPhasePlanner:
         *,
         resident_sessions: int,
         request_rate: float,
+        refresh_count: int | None = None,
     ) -> PhasePartition:
         ranks = tuple(sorted(loads))
         if len(ranks) < 2:
@@ -105,6 +106,8 @@ class ABotPhasePlanner:
         # Small homogeneous deployments can enumerate every disjoint split.
         # At larger scale use ordered cuts, avoiding an exponential solve.
         for count in range(1, len(ranks)):
+            if refresh_count is not None and count != refresh_count:
+                continue
             refresh_sets = combinations(ranks, count) if len(ranks) <= 8 else (ranks[-count:],)
             for refresh in refresh_sets:
                 denoise = tuple(rank for rank in ranks if rank not in refresh)

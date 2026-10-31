@@ -48,6 +48,9 @@ class PhaseReplayCoordinator:
             ("urgent_priority", False),
             ("resume_min_pause", 1.0),
             ("lead_cap", None),
+            ("lead_cap_change", None),
+            ("refresh_ranks", None),
+            ("warm_conditioning", False),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -85,6 +88,8 @@ class PhaseReplayCoordinator:
         self.chunk_starts = Counter()
         # Logical in-order 12 FPS playout end per session; lead = end - now.
         self.playout_end: dict[str, float] = {}
+        # First time a Job passed admission (start of pool wait, end of hold).
+        self.first_submit: dict[str, float] = {}
         self.counts, self.profile_counts, self.batch_histogram = Counter(), Counter(), Counter()
         self.transfer_bytes, self.transfer_seconds = Counter(), Counter()
         self.session_numbers = {event.session_id: i for i, event in enumerate(e for e in events if e.kind == "arrival")}
@@ -102,6 +107,11 @@ class PhaseReplayCoordinator:
 
     def _lead(self, sid: str, now: float) -> float:
         return max(0.0, self.playout_end.get(sid, now) - now)
+
+    def _cap_for(self, job: Any) -> float:
+        if job.kind == "action" and getattr(job, "state_changed", False) and self.args.lead_cap_change is not None:
+            return self.args.lead_cap_change
+        return self.args.lead_cap
 
     def _ingress(self, now: float, duration: float) -> None:
         from telefuser.service.livekit.motivation_scheduler import SessionSchedulingState
@@ -405,7 +415,7 @@ class PhaseReplayCoordinator:
                 and job is not None
                 and sid in self.owners
                 and not is_urgent_job(job, self.chunk_starts[sid])
-                and self._lead(sid, now) > self.args.lead_cap
+                and self._lead(sid, now) > self._cap_for(job)
             ):
                 # Enough video is already queued for playout: hold the head
                 # (newer controls replace it) instead of running further ahead.
@@ -456,6 +466,7 @@ class PhaseReplayCoordinator:
             # credit. Quality is refreshed while queued, not frozen forever.
             self.denoise_queue.cancel(sid)
             fidelity = self.planner.fidelities[choice.fidelity]
+            self.first_submit.setdefault(job.job_id, now)
             self.denoise_queue.submit(
                 PhasePoolTask(
                     sid,
@@ -646,6 +657,7 @@ class PhaseReplayCoordinator:
                             "job_id": job.job_id,
                             "job_released_seconds": job.created_at,
                             "dispatched_seconds": active["started"],
+                            "admitted_seconds": self.first_submit.pop(job.job_id, None),
                             "denoise_rank": choice.denoise_rank,
                             "urgent": bool(active.get("urgent")),
                             "state_changed": bool(getattr(job, "state_changed", False)),
@@ -816,6 +828,7 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
         slots=args.latent_slots,
         windows=windows,
         backend=args.backend,
+        keep_conditioning=bool(getattr(args, "warm_conditioning", False)),
     )
     connector.send({"event": "calibration", "load": asdict(load) | {"sessions": []}})
     actor = ABotPhaseWorker(pipeline, connector, rank=rank, load=load, backend=args.backend, transport=transport)
@@ -853,6 +866,7 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
             loads,
             resident_sessions=plan["sessions"],
             request_rate=plan["phase_action_releases"] / plan["duration_seconds"],
+            refresh_count=args.refresh_ranks,
         )
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "online-calibration.json").write_text(
@@ -963,7 +977,21 @@ def main() -> None:
         action="store_true",
         help="Keep VAE and T5 on the GPU like the LiveKit services (no CPU offload after calibration)",
     )
+    parser.add_argument(
+        "--lead-cap-change",
+        type=float,
+        default=None,
+        help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
+    )
+    parser.add_argument("--refresh-ranks", type=int, default=None, help="Force this many refresh ranks in the D/R split")
+    parser.add_argument(
+        "--warm-conditioning",
+        action="store_true",
+        help="Keep the calibration prompt/image conditioning memo (the LiveKit services never clear it)",
+    )
     args = parser.parse_args()
+    if args.lead_cap_change is not None and args.lead_cap is None:
+        parser.error("--lead-cap-change requires --lead-cap")
     if args.lead_cap is not None and args.lead_cap < 0:
         parser.error("--lead-cap must be non-negative")
     if args.idle_continuation and args.lead_cap is None:

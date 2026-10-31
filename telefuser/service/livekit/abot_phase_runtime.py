@@ -51,6 +51,7 @@ def calibrate_phase_worker(
     slots: int,
     windows: list[int],
     backend: str,
+    keep_conditioning: bool = False,
 ) -> PhaseWorkerLoad:
     """Probe independent phase curves at warm KV occupancy outside trace time."""
     runtime = pipeline.create_continuous_runtime(
@@ -160,7 +161,8 @@ def calibrate_phase_worker(
     runtime.close(materialize=False)
     del runtime, samples
     torch.cuda.empty_cache()
-    pipeline._conditioning_cache.clear()
+    if not keep_conditioning:
+        pipeline._conditioning_cache.clear()
     return PhaseWorkerLoad(rank, slots, budget, bytes_per_frame, cross_bytes, timings, memory_stats=memory_stats)
 
 
