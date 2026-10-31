@@ -51,6 +51,7 @@ class PhaseReplayCoordinator:
             ("lead_cap_change", None),
             ("refresh_ranks", None),
             ("warm_conditioning", False),
+            ("change_vs_dispatched", False),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -90,6 +91,8 @@ class PhaseReplayCoordinator:
         self.playout_end: dict[str, float] = {}
         # First time a Job passed admission (start of pool wait, end of hold).
         self.first_submit: dict[str, float] = {}
+        # Controls of each session's most recently dispatched action Job.
+        self.dispatched_controls: dict[str, tuple[str, ...]] = {}
         self.counts, self.profile_counts, self.batch_histogram = Counter(), Counter(), Counter()
         self.transfer_bytes, self.transfer_seconds = Counter(), Counter()
         self.session_numbers = {event.session_id: i for i, event in enumerate(e for e in events if e.kind == "arrival")}
@@ -108,9 +111,16 @@ class PhaseReplayCoordinator:
     def _lead(self, sid: str, now: float) -> float:
         return max(0.0, self.playout_end.get(sid, now) - now)
 
-    def _cap_for(self, job: Any) -> float:
-        if job.kind == "action" and getattr(job, "state_changed", False) and self.args.lead_cap_change is not None:
-            return self.args.lead_cap_change
+    def _cap_for(self, job: Any, sid: str) -> float:
+        if job.kind == "action" and self.args.lead_cap_change is not None:
+            if self.args.change_vs_dispatched:
+                # A latest-wins head may carry new controls even when the
+                # release that introduced them was superseded by a heartbeat.
+                changed = tuple(job.controls) != self.dispatched_controls.get(sid)
+            else:
+                changed = bool(getattr(job, "state_changed", False))
+            if changed:
+                return self.args.lead_cap_change
         return self.args.lead_cap
 
     def _ingress(self, now: float, duration: float) -> None:
@@ -350,6 +360,8 @@ class PhaseReplayCoordinator:
                         choice, job = task.payload
                         state = self.states[sid]
                         state.mark_dispatched(job)
+                        if job.kind == "action":
+                            self.dispatched_controls[sid] = tuple(job.controls)
                         self.active[sid] = {
                             "started": now,
                             "deadline": task.deadline,
@@ -415,7 +427,7 @@ class PhaseReplayCoordinator:
                 and job is not None
                 and sid in self.owners
                 and not is_urgent_job(job, self.chunk_starts[sid])
-                and self._lead(sid, now) > self._cap_for(job)
+                and self._lead(sid, now) > self._cap_for(job, sid)
             ):
                 # Enough video is already queued for playout: hold the head
                 # (newer controls replace it) instead of running further ahead.
@@ -982,6 +994,11 @@ def main() -> None:
         type=float,
         default=None,
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
+    )
+    parser.add_argument(
+        "--change-vs-dispatched",
+        action="store_true",
+        help="Apply --lead-cap-change when a Job's controls differ from the last dispatched action (not last release)",
     )
     parser.add_argument("--refresh-ranks", type=int, default=None, help="Force this many refresh ranks in the D/R split")
     parser.add_argument(
