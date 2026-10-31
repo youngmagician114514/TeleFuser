@@ -53,6 +53,7 @@ class PhaseReplayCoordinator:
             ("warm_conditioning", False),
             ("change_vs_dispatched", False),
             ("urgent_changes", False),
+            ("denoise_slots", None),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -886,6 +887,11 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
             request_rate=plan["phase_action_releases"] / plan["duration_seconds"],
             refresh_count=args.refresh_ranks,
         )
+        if args.denoise_slots is not None:
+            # Small denoise steps bound per-step latency; refresh ranks keep
+            # --latent-slots so clean-state commits can still batch.
+            for r in partition.denoise_ranks:
+                loads[r].slots = min(loads[r].slots, args.denoise_slots)
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "online-calibration.json").write_text(
             json.dumps(
@@ -1002,6 +1008,12 @@ def main() -> None:
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
     )
     parser.add_argument(
+        "--denoise-slots",
+        type=int,
+        default=None,
+        help="Latent-row cap per step on denoise ranks only (refresh ranks keep --latent-slots)",
+    )
+    parser.add_argument(
         "--urgent-changes",
         action="store_true",
         help="Give actions whose controls differ from the last dispatched action the urgent lane/priority",
@@ -1018,6 +1030,8 @@ def main() -> None:
         help="Keep the calibration prompt/image conditioning memo (the LiveKit services never clear it)",
     )
     args = parser.parse_args()
+    if args.denoise_slots is not None and (args.denoise_slots < 3 or args.denoise_slots % 3):
+        parser.error("--denoise-slots must be a positive multiple of 3")
     if args.lead_cap_change is not None and args.lead_cap is None:
         parser.error("--lead-cap-change requires --lead-cap")
     if args.lead_cap is not None and args.lead_cap < 0:
