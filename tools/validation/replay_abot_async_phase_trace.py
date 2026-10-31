@@ -52,6 +52,7 @@ class PhaseReplayCoordinator:
             ("refresh_ranks", None),
             ("warm_conditioning", False),
             ("change_vs_dispatched", False),
+            ("urgent_changes", False),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -487,7 +488,12 @@ class PhaseReplayCoordinator:
                     fidelity.denoise_steps,
                     now + choice.slack_seconds,
                     payload=(choice, job),
-                    urgent=is_urgent_job(job, self.chunk_starts[sid]),
+                    urgent=is_urgent_job(job, self.chunk_starts[sid])
+                    or (
+                        bool(self.args.urgent_changes)
+                        and job.kind == "action"
+                        and tuple(job.controls) != self.dispatched_controls.get(sid)
+                    ),
                     ready_at=job.created_at,
                 )
             )
@@ -994,6 +1000,11 @@ def main() -> None:
         type=float,
         default=None,
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
+    )
+    parser.add_argument(
+        "--urgent-changes",
+        action="store_true",
+        help="Give actions whose controls differ from the last dispatched action the urgent lane/priority",
     )
     parser.add_argument(
         "--change-vs-dispatched",
