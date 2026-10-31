@@ -54,6 +54,7 @@ class PhaseReplayCoordinator:
             ("change_vs_dispatched", False),
             ("urgent_changes", False),
             ("denoise_slots", None),
+            ("change_hold_max", None),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -95,6 +96,8 @@ class PhaseReplayCoordinator:
         self.first_submit: dict[str, float] = {}
         # Controls of each session's most recently dispatched action Job.
         self.dispatched_controls: dict[str, tuple[str, ...]] = {}
+        # When a changed-control head was first held by the lead cap.
+        self.change_held_since: dict[str, float] = {}
         self.counts, self.profile_counts, self.batch_histogram = Counter(), Counter(), Counter()
         self.transfer_bytes, self.transfer_seconds = Counter(), Counter()
         self.session_numbers = {event.session_id: i for i, event in enumerate(e for e in events if e.kind == "arrival")}
@@ -112,6 +115,21 @@ class PhaseReplayCoordinator:
 
     def _lead(self, sid: str, now: float) -> float:
         return max(0.0, self.playout_end.get(sid, now) - now)
+
+    def _is_change(self, job: Any, sid: str) -> bool:
+        if job.kind != "action":
+            return False
+        if self.args.change_vs_dispatched:
+            return tuple(job.controls) != self.dispatched_controls.get(sid)
+        return bool(getattr(job, "state_changed", False))
+
+    def _change_hold_expired(self, job: Any, sid: str, now: float) -> bool:
+        """Bound how long a new intent may wait for the playout lead to drain."""
+        if self.args.change_hold_max is None or not self._is_change(job, sid):
+            self.change_held_since.pop(sid, None)
+            return False
+        since = self.change_held_since.setdefault(sid, now)
+        return now - since >= self.args.change_hold_max
 
     def _cap_for(self, job: Any, sid: str) -> float:
         if job.kind == "action" and self.args.lead_cap_change is not None:
@@ -364,6 +382,7 @@ class PhaseReplayCoordinator:
                         state.mark_dispatched(job)
                         if job.kind == "action":
                             self.dispatched_controls[sid] = tuple(job.controls)
+                            self.change_held_since.pop(sid, None)
                         self.active[sid] = {
                             "started": now,
                             "deadline": task.deadline,
@@ -430,6 +449,7 @@ class PhaseReplayCoordinator:
                 and sid in self.owners
                 and not is_urgent_job(job, self.chunk_starts[sid])
                 and self._lead(sid, now) > self._cap_for(job, sid)
+                and not self._change_hold_expired(job, sid, now)
             ):
                 # Enough video is already queued for playout: hold the head
                 # (newer controls replace it) instead of running further ahead.
@@ -1006,6 +1026,12 @@ def main() -> None:
         type=float,
         default=None,
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
+    )
+    parser.add_argument(
+        "--change-hold-max",
+        type=float,
+        default=None,
+        help="Release a changed-control Job after it has been held this long by the lead cap",
     )
     parser.add_argument(
         "--denoise-slots",
