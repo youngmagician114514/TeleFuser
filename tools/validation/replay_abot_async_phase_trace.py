@@ -55,6 +55,9 @@ class PhaseReplayCoordinator:
             ("urgent_changes", False),
             ("denoise_slots", None),
             ("change_hold_max", None),
+            ("denoise_slots_high", None),
+            ("adaptive_backlog", 1),
+            ("adaptive_hold", 0.5),
             ("idle_continuation", False),
             ("resident_conditioning", False),
         ):
@@ -98,6 +101,12 @@ class PhaseReplayCoordinator:
         self.dispatched_controls: dict[str, tuple[str, ...]] = {}
         # When a changed-control head was first held by the lead cap.
         self.change_held_since: dict[str, float] = {}
+        # Load-adaptive denoise step cap: low cap while the pool keeps up,
+        # high cap (more batching) once admitted work starts to back up.
+        self.adaptive_high_until = -1.0
+        self.adaptive_state = None
+        self.adaptive_time = Counter()
+        self.adaptive_last = None
         self.counts, self.profile_counts, self.batch_histogram = Counter(), Counter(), Counter()
         self.transfer_bytes, self.transfer_seconds = Counter(), Counter()
         self.session_numbers = {event.session_id: i for i, event in enumerate(e for e in events if e.kind == "arrival")}
@@ -363,7 +372,30 @@ class PhaseReplayCoordinator:
         self._evict_state(sid, target)
         self.counts["inflight_preemptions_reverted"] += 1
 
+    def _adapt_denoise_slots(self, now: float) -> None:
+        if self.args.denoise_slots_high is None or self.args.denoise_slots is None:
+            return
+        # Only work that already waited in the pool counts: a task submitted in
+        # this iteration may still be placed by the dispatch that follows.
+        backlog = sum(
+            1 for t in self.denoise_queue.pending.values() if now - self.first_submit.get(t.job_id, now) >= 0.02
+        )
+        if backlog >= self.args.adaptive_backlog:
+            self.adaptive_high_until = now + self.args.adaptive_hold
+        high = now < self.adaptive_high_until
+        if self.adaptive_last is not None and self.adaptive_state is not None:
+            self.adaptive_time["high" if self.adaptive_state else "low"] += max(0.0, now - self.adaptive_last)
+        self.adaptive_last = now
+        if high != self.adaptive_state:
+            if self.adaptive_state is not None:
+                self.counts["adaptive_switches"] += 1
+            self.adaptive_state = high
+            cap = self.args.denoise_slots_high if high else self.args.denoise_slots
+            for r in self.partition.denoise_ranks:
+                self.loads[r].slots = cap
+
     def _dispatch_pools(self, now: float) -> None:
+        self._adapt_denoise_slots(now)
         if self.args.inflight_preemption and self.fast_ranks:
             self._preempt_fast_lanes()
         for phase, pool in (("denoise", self.denoise_queue), ("refresh", self.refresh_queue)):
@@ -740,6 +772,13 @@ class PhaseReplayCoordinator:
                 "lane_counts": dict(self.denoise_queue.lane_counts),
             },
             "profile_job_counts": dict(self.profile_counts),
+            "adaptive_denoise_slots": {
+                "low": self.args.denoise_slots,
+                "high": self.args.denoise_slots_high,
+                "backlog_threshold": self.args.adaptive_backlog,
+                "hold_seconds": self.args.adaptive_hold,
+                "seconds": dict(self.adaptive_time),
+            },
             "per_rank_physical_batch_histogram": dict(self.batch_histogram),
             "phase_transfer_bytes": dict(self.transfer_bytes),
             "phase_transfer_seconds": dict(self.transfer_seconds),
@@ -1028,6 +1067,14 @@ def main() -> None:
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
     )
     parser.add_argument(
+        "--denoise-slots-high",
+        type=int,
+        default=None,
+        help="Load-adaptive: raise the denoise step cap from --denoise-slots to this while admitted work backs up",
+    )
+    parser.add_argument("--adaptive-backlog", type=int, default=1, help="Pending denoise tasks that trigger the high cap")
+    parser.add_argument("--adaptive-hold", type=float, default=0.5, help="Seconds the high cap persists after backlog clears")
+    parser.add_argument(
         "--change-hold-max",
         type=float,
         default=None,
@@ -1056,6 +1103,8 @@ def main() -> None:
         help="Keep the calibration prompt/image conditioning memo (the LiveKit services never clear it)",
     )
     args = parser.parse_args()
+    if args.denoise_slots_high is not None and (args.denoise_slots is None or args.denoise_slots_high < args.denoise_slots or args.denoise_slots_high % 3):
+        parser.error("--denoise-slots-high needs --denoise-slots and must be a multiple of 3 not below it")
     if args.denoise_slots is not None and (args.denoise_slots < 3 or args.denoise_slots % 3):
         parser.error("--denoise-slots must be a positive multiple of 3")
     if args.lead_cap_change is not None and args.lead_cap is None:
