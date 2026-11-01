@@ -239,6 +239,7 @@ def select_phase_batch(
     *,
     urgent_only: bool = False,
     urgent_first: bool = False,
+    max_rows: int | None = None,
 ) -> tuple[str, ...]:
     """Replan one physical step against a feasible serial clearing schedule.
 
@@ -253,6 +254,9 @@ def select_phase_batch(
     tasks = {sid: task for sid, task in runtime._requests.items() if sid in metadata}
     if not tasks:
         return ()
+    # ``max_rows`` decouples how many Jobs a worker holds from how many rows
+    # one physical step runs: admitted Jobs wait at a step boundary instead.
+    cap = min(runtime.max_batch_size, max_rows) if max_rows else runtime.max_batch_size
     if urgent_first and not urgent_only:
         urgent = {sid: task for sid, task in tasks.items() if metadata[sid].get("urgent")}
         if urgent:
@@ -265,7 +269,7 @@ def select_phase_batch(
             selected, rows = [], 0
             for sid in [sid for sid in order if urgent[sid].latent_batch_key() == key] + ordinary:
                 task_rows = tasks[sid].full_shape[2]
-                if rows + task_rows > runtime.max_batch_size:
+                if rows + task_rows > cap:
                     continue
                 selected.append(sid)
                 rows += task_rows
@@ -291,5 +295,5 @@ def select_phase_batch(
     ]
     phase = "refresh" if next(iter(tasks.values())).refreshing else "denoise"
     return plan_phase_steps(
-        groups, max_rows=runtime.max_batch_size, seconds=lambda window, rows: load.seconds(phase, window, rows)
+        groups, max_rows=cap, seconds=lambda window, rows: load.seconds(phase, window, rows)
     ).sessions

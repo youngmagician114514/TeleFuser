@@ -202,6 +202,7 @@ class ABotPhaseWorker:
         # Batch workers (and every worker without dedicated lanes) still lead
         # each step with urgent rows and admit urgent Jobs first.
         self.urgent_first = False
+        self.step_rows = None
         self._decode_states: dict[str, Any] = {}
         self._decode_next: dict[str, int] = {}
         self._decode_waiting: dict[str, dict[int, tuple[dict, torch.Tensor]]] = {}
@@ -375,6 +376,7 @@ class ABotPhaseWorker:
             self.pool_scheduling = command.get("pool_scheduling", False)
             self.fast_lane = bool(command.get("fast_lane", False))
             self.urgent_first = bool(command.get("urgent_first", False))
+            self.step_rows = command.get("step_rows")
         elif kind == "create":
             from PIL import Image
 
@@ -595,6 +597,7 @@ class ABotPhaseWorker:
                         self.load,
                         urgent_only=self.fast_lane,
                         urgent_first=self.urgent_first,
+                        max_rows=self.step_rows,
                     )
                     if running and not compute_pending
                     else ()

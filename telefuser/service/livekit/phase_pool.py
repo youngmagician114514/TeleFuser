@@ -167,6 +167,7 @@ class SharedPhaseQueue:
         now: float,
         state_cost: Callable[[PhasePoolTask, int], PhaseStateCost | None],
         reserve: Callable[[PhasePoolTask, int], None],
+        affinity: Callable[[PhasePoolTask, int], int] | None = None,
     ) -> list[PhasePoolDispatch]:
         result = []
         lanes = bool(self.fast_ranks) or self.urgent_priority
@@ -211,7 +212,11 @@ class SharedPhaseQueue:
                     # this candidate account for every requested state copy.
                     finish = load.outstanding_seconds + sum(cost.seconds for _, cost in selected) + duration
                     lateness = sum(max(0.0, now + finish - item.deadline) for item, _ in selected) / count
-                    order = (lateness, finish / count, finish, tuple(item.job_id for item, _ in selected), rank)
+                    # Affinity (lower is better) keeps a session on the rank
+                    # that already holds its state/decoder when that costs no
+                    # lateness, avoiding a hand-off on the critical path.
+                    sticky = sum(affinity(item, rank) for item, _ in selected) if affinity else 0
+                    order = (lateness, sticky, finish / count, finish, tuple(item.job_id for item, _ in selected), rank)
                     if best is None or order < best[0]:
                         best = (order, PhasePoolDispatch(rank, tuple(item for item, _ in selected), duration))
             if best is None:

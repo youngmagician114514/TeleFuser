@@ -56,6 +56,8 @@ class PhaseReplayCoordinator:
             ("denoise_slots", None),
             ("change_hold_max", None),
             ("denoise_slots_high", None),
+            ("denoise_step_rows", None),
+            ("pool_affinity", False),
             ("adaptive_backlog", 1),
             ("adaptive_hold", 0.5),
             ("idle_continuation", False),
@@ -404,6 +406,11 @@ class PhaseReplayCoordinator:
                 now=now,
                 state_cost=lambda task, rank: self._state_cost(task, rank, phase),
                 reserve=lambda task, rank: self._reserve_phase_state(task, rank, phase),
+                affinity=(
+                    (lambda task, rank: 0 if rank == self.decode_owners.get(task.session_id) else 1)
+                    if self.args.pool_affinity and phase == "denoise"
+                    else None
+                ),
             )
             for dispatch in choices:
                 for task in dispatch.tasks:
@@ -636,6 +643,13 @@ class PhaseReplayCoordinator:
                 self.transfer_seconds[phase] += seconds
                 self.counts[f"{phase}_transfers"] += 1
         elif event == "phase_batch":
+            if record["phase"] == "denoise":
+                # First physical step of an admitted Job = GPU compute start
+                # (the analogue of LiveKit's model_started timestamp).
+                for sid in record.get("sessions", ()):
+                    active = self.active.get(sid)
+                    if active is not None and "compute_started" not in active:
+                        active["compute_started"] = now - float(record["seconds"])
             if len(record["windows"]) == 1:
                 self.loads[rank].observe(record["phase"], record["windows"][0], record["rows"], record["seconds"])
             self.batch_histogram[f"{rank}:{record['phase']}:rows{record['rows']}"] += 1
@@ -729,6 +743,7 @@ class PhaseReplayCoordinator:
                             "job_released_seconds": job.created_at,
                             "dispatched_seconds": active["started"],
                             "admitted_seconds": self.first_submit.pop(job.job_id, None),
+                            "compute_started_seconds": active.get("compute_started"),
                             "denoise_rank": choice.denoise_rank,
                             "urgent": bool(active.get("urgent")),
                             "state_changed": bool(getattr(job, "state_changed", False)),
@@ -979,6 +994,7 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
                     "pool_scheduling": True,
                     "fast_lane": fast,
                     "urgent_first": urgent_first,
+                    "step_rows": args.denoise_step_rows if role == "denoise" else None,
                 },
             )
         print(f"Fast lanes: {sorted(select_fast_ranks(partition.denoise_ranks, args.fast_ranks))}", flush=True)
@@ -1065,6 +1081,17 @@ def main() -> None:
         type=float,
         default=None,
         help="Lead cap for Jobs whose controls changed (default: --lead-cap)",
+    )
+    parser.add_argument(
+        "--denoise-step-rows",
+        type=int,
+        default=None,
+        help="Rows one physical denoise step may run; admitted Jobs beyond it wait at step boundaries",
+    )
+    parser.add_argument(
+        "--pool-affinity",
+        action="store_true",
+        help="Prefer the rank that owns a session's decoder/state when it costs no lateness",
     )
     parser.add_argument(
         "--denoise-slots-high",
