@@ -240,6 +240,7 @@ def select_phase_batch(
     urgent_only: bool = False,
     urgent_first: bool = False,
     max_rows: int | None = None,
+    restrict_sessions: set[str] | None = None,
 ) -> tuple[str, ...]:
     """Replan one physical step against a feasible serial clearing schedule.
 
@@ -251,7 +252,11 @@ def select_phase_batch(
     Job compatible with the oldest one advances, and ordinary rows fill the
     remaining slots in deadline order, so priority never idles batch rows.
     """
-    tasks = {sid: task for sid, task in runtime._requests.items() if sid in metadata}
+    tasks = {
+        sid: task
+        for sid, task in runtime._requests.items()
+        if sid in metadata and (restrict_sessions is None or sid in restrict_sessions)
+    }
     if not tasks:
         return ()
     # ``max_rows`` decouples how many Jobs a worker holds from how many rows

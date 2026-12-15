@@ -67,6 +67,9 @@ class SharedPhaseQueue:
     # with ordinary rows, so any rank acts as a fast lane exactly while it
     # holds urgent work and as a batch rank otherwise.
     urgent_priority: bool = False
+    # None keeps normal compatible cohorting; one disables cross-session
+    # BubbleBatch while preserving each Job's sibling rows.
+    max_batch_tasks: int | None = None
     urgent_active: dict[str, int] = field(default_factory=dict)
     lane_counts: dict[str, int] = field(default_factory=dict)
 
@@ -196,6 +199,8 @@ class SharedPhaseQueue:
                 feasible.sort(key=lambda pair: (pair[0].deadline, pair[0].job_id))
                 selected, rows, extra_bytes = [], 0, 0
                 for task, copy in feasible:
+                    if self.max_batch_tasks is not None and len(selected) >= self.max_batch_tasks:
+                        break
                     rows += task.rows
                     extra_bytes += copy.extra_bytes
                     if rows > available or load.reserved_bytes + extra_bytes > load.kv_budget_bytes:

@@ -76,6 +76,11 @@ class PairHandoffQueue:
 
     def _start(self, record: dict[str, Any]) -> None:
         self.active[record["transfer_id"]] = (record, set())
+        # Shared D/R workers can hand a phase to themselves.  This is a local
+        # handoff, so do not submit a self-peer NCCL operation.
+        if record["source"] == record["destination"]:
+            self.send(record["source"], dict(record, command="local_handoff"))
+            return
         self.send(record["destination"], dict(record, command="receive"))
         self.send(record["source"], dict(record, command="send"))
 
@@ -84,9 +89,10 @@ class PairHandoffQueue:
         if rank not in (record["source"], record["destination"]) or rank in completed:
             raise RuntimeError(f"Invalid transfer completion {transfer_id} from {rank}")
         completed.add(rank)
-        if len(completed) < 2:
+        required = 1 if record["source"] == record["destination"] else 2
+        if len(completed) < required:
             return
-        pair = tuple(sorted(completed))
+        pair = tuple(sorted((record["source"], record["destination"])))
         self.pending[pair].popleft()
         del self.active[transfer_id]
         if self.pending[pair]:

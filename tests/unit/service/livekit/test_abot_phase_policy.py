@@ -99,6 +99,18 @@ def test_untagged_pair_ordering_does_not_serialize_other_pairs():
     assert not queue.pending and not queue.active
 
 
+def test_shared_worker_handoff_does_not_require_a_self_peer():
+    commands = []
+    queue = PairHandoffQueue(lambda rank, command: commands.append((rank, command)))
+    record = {"transfer_id": "local", "source": 2, "destination": 2, "phase": "latent"}
+
+    queue.submit(record)
+    assert commands == [(2, {**record, "command": "local_handoff"})]
+    queue.complete("local", 2)
+
+    assert not queue.pending and not queue.active
+
+
 def test_idle_resident_sessions_do_not_predict_nonexistent_ready_batches():
     loads, planner = _loads(), _planner()
     partition = planner.partition(loads, resident_sessions=24, request_rate=1)

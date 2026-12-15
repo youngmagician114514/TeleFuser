@@ -62,6 +62,9 @@ class PhaseReplayCoordinator:
             ("adaptive_hold", 0.5),
             ("idle_continuation", False),
             ("resident_conditioning", False),
+            ("completion_boundary", "disaggregated"),
+            ("chunk_level", False),
+            ("refresh_single", False),
         ):
             if not hasattr(args, name):
                 setattr(args, name, default)
@@ -81,7 +84,10 @@ class PhaseReplayCoordinator:
             urgent_spill_seconds=args.urgent_spill_seconds,
             urgent_priority=bool(args.urgent_priority),
         )
-        self.refresh_queue = SharedPhaseQueue("refresh", partition.refresh_ranks)
+        self.refresh_queue = SharedPhaseQueue(
+            "refresh", partition.refresh_ranks, max_batch_tasks=1 if args.refresh_single else None
+        )
+        self.chunk_pinned: set[str] = set()
         # Mid-denoise moves from fast lanes: sid -> (source, target, job_id, seconds).
         self.inflight_moves: dict[str, tuple[int, int, str, float]] = {}
         # Jobs whose move was reverted once are not requested again.
@@ -660,23 +666,8 @@ class PhaseReplayCoordinator:
         elif event in {"decoded", "kv_committed"}:
             parts = self.completed_parts[record["job_id"]]
             parts[event] = dict(record, at=now)
-            if event == "decoded":
-                sid = record["session_id"]
-                active = parts["active"]
-                frames = record["frames"]
-                self.states[sid].record_generated_output(
-                    active["job"], completed_at=now, output_seconds=frames / 12, quality=active["choice"].quality
-                )
-                self.playout_end[sid] = max(now, self.playout_end.get(sid, now)) + frames / 12
-                if self.args.idle_continuation and active["job"].kind == "idle":
-                    # Continuation video plays immediately; the lead cap, not a
-                    # held one-chunk prefetch, bounds how far idle work runs.
-                    self.states[sid].idle_video_remaining_seconds = 0.0
-                    self.states[sid].idle_video_held = False
-                self.pending_outputs[sid] -= 1
-                self.profile_counts[active["choice"].fidelity] += 1
-                self.counts[f"{active['job'].kind}_jobs_completed"] += 1
-                self.counts["generated_frames"] += frames
+            if event == "decoded" and self.args.completion_boundary == "disaggregated":
+                self._record_visible_output(record["session_id"], parts, now)
             if event == "kv_committed":
                 # Clean state is the causal execution boundary. RGB remains
                 # separately tracked and cannot hold the next DiT Job idle.
@@ -694,7 +685,16 @@ class PhaseReplayCoordinator:
                 del self.active[sid]
                 self.states[sid].in_flight = None
                 self.chunk_starts[sid] += 3
+                if self.args.completion_boundary == "coupled" and "decoded" in parts:
+                    # Strict coupled control: decoded RGB is retained as a
+                    # phase event, but becomes visible only at KV commit.
+                    self._record_visible_output(sid, parts, now)
             if "decoded" in parts and "kv_committed" in parts:
+                if self.args.completion_boundary == "coupled":
+                    # Use the coordinator's current monotonic time for the
+                    # state machine; queued worker events may carry an older
+                    # timestamp than the latest ingress advancement.
+                    self._record_visible_output(record["session_id"], parts, now)
                 self._complete(record["session_id"], parts)
         elif event == "session_closed":
             sid = record["session_id"]
@@ -712,14 +712,16 @@ class PhaseReplayCoordinator:
     def _complete(self, sid: str, parts: dict[str, Any]) -> None:
         active = parts["active"]
         choice = active["choice"]
-        # Record both boundaries, but credit playout at RGB arrival rather
-        # than delaying available video behind the clean-state commit.
         frames = parts["decoded"]["frames"]
         job = active["job"]
-        decoded_at = parts["decoded"]["at"]
+        completed_at = (
+            parts["kv_committed"]["at"]
+            if self.args.completion_boundary == "coupled"
+            else parts["decoded"]["at"]
+        )
         log = self.response_logs.get(sid)
         if log is not None:
-            log.generated.append((job.created_at, decoded_at, frames))
+            log.generated.append((job.created_at, completed_at, frames))
         self.dispatch.write(
             json.dumps(
                 {
@@ -727,9 +729,10 @@ class PhaseReplayCoordinator:
                     "outcome": "ok",
                     "batch_size": 1,
                     "physical_batch_unit": "see phase-events.jsonl",
-                    "model_completed_monotonic_seconds": decoded_at,
-                    "model_duration_seconds": decoded_at - active["started"],
+                    "model_completed_monotonic_seconds": completed_at,
+                    "model_duration_seconds": completed_at - active["started"],
                     "clean_state_committed_seconds": parts["kv_committed"]["at"],
+                    "completion_boundary": self.args.completion_boundary,
                     "sessions": [
                         {
                             "session_id": sid,
@@ -755,6 +758,24 @@ class PhaseReplayCoordinator:
             + "\n"
         )
         del self.completed_parts[active["job_id"]]
+
+    def _record_visible_output(self, sid: str, parts: dict[str, Any], now: float) -> None:
+        if parts.get("visible_recorded"):
+            return
+        active = parts["active"]
+        frames = parts["decoded"]["frames"]
+        self.states[sid].record_generated_output(
+            active["job"], completed_at=now, output_seconds=frames / 12, quality=active["choice"].quality
+        )
+        self.playout_end[sid] = max(now, self.playout_end.get(sid, now)) + frames / 12
+        if self.args.idle_continuation and active["job"].kind == "idle":
+            self.states[sid].idle_video_remaining_seconds = 0.0
+            self.states[sid].idle_video_held = False
+        self.pending_outputs[sid] -= 1
+        self.profile_counts[active["choice"].fidelity] += 1
+        self.counts[f"{active['job'].kind}_jobs_completed"] += 1
+        self.counts["generated_frames"] += frames
+        parts["visible_recorded"] = True
 
     def summary(self, status: str) -> None:
         self.dispatch.flush()
@@ -808,7 +829,17 @@ class PhaseReplayCoordinator:
             "pending_action_slots": self.args.pending_slots,
             "latent_slots_per_rank": self.args.latent_slots,
             "idle_enabled": True,
-            "measurement_boundary": "actual TAeW RGB completion; client/output conversion excluded",
+            "measurement_boundary": (
+                "actual TAeW RGB completion; client/output conversion excluded"
+                if self.args.completion_boundary == "disaggregated"
+                else "clean-state commit (coupled completion control); client/output conversion excluded"
+            ),
+            "completion_boundary": self.args.completion_boundary,
+            "strict_ablation": {
+                "chunk_level": bool(self.args.chunk_level),
+                "refresh_single": bool(self.args.refresh_single),
+                "lead_cap": self.args.lead_cap,
+            },
             "execution": "independent GPU loops; async P2P incremental SST; no serving world-wave barrier",
             "partition_lifecycle": "logical D/R pools; shared stage queues; costed boundary state placement",
             "pool_queues": {
@@ -995,6 +1026,7 @@ def replay(args: Any, scenario: Any, events: list, plan: dict) -> None:
                     "fast_lane": fast,
                     "urgent_first": urgent_first,
                     "step_rows": args.denoise_step_rows if role == "denoise" else None,
+                    "chunk_level": bool(args.chunk_level),
                 },
             )
         print(f"Fast lanes: {sorted(select_fast_ranks(partition.denoise_ranks, args.fast_ranks))}", flush=True)
@@ -1124,6 +1156,22 @@ def main() -> None:
         help="Apply --lead-cap-change when a Job's controls differ from the last dispatched action (not last release)",
     )
     parser.add_argument("--refresh-ranks", type=int, default=None, help="Force this many refresh ranks in the D/R split")
+    parser.add_argument(
+        "--completion-boundary",
+        choices=("disaggregated", "coupled"),
+        default="disaggregated",
+        help="Whether visible output is credited at RGB decode or at the clean-KV commit boundary",
+    )
+    parser.add_argument(
+        "--chunk-level",
+        action="store_true",
+        help="Strict ablation control: pin an admitted denoise cohort until its whole chunk reaches refresh",
+    )
+    parser.add_argument(
+        "--refresh-single",
+        action="store_true",
+        help="Strict BubbleBatch control: allow only one logical refresh Job per invocation",
+    )
     parser.add_argument(
         "--warm-conditioning",
         action="store_true",

@@ -203,6 +203,8 @@ class ABotPhaseWorker:
         # each step with urgent rows and admit urgent Jobs first.
         self.urgent_first = False
         self.step_rows = None
+        self.chunk_level = False
+        self._chunk_pinned: set[str] = set()
         self._decode_states: dict[str, Any] = {}
         self._decode_next: dict[str, int] = {}
         self._decode_waiting: dict[str, dict[int, tuple[dict, torch.Tensor]]] = {}
@@ -371,12 +373,39 @@ class ABotPhaseWorker:
             return False
         if kind == "error":
             raise RuntimeError(command["message"])
+        if kind == "local_handoff":
+            # Reuse the exported leaves in place when D and R share a worker;
+            # self-peer NCCL communicators are intentionally not created.
+            transfer_id = command["transfer_id"]
+            leaves = self._exports.pop(transfer_id)
+            ready = self._export_events.pop(transfer_id, None)
+            if ready is not None and self.device.type == "cuda":
+                torch.cuda.current_stream(self.device).wait_event(ready)
+            payload = rebuild_tensor_tree(command["skeleton"], leaves)
+            self.commands.put(dict(command, command="import", payload=payload, page_slot=None))
+            total_bytes = sum(
+                value.numel() * value.element_size()
+                for value in leaves.values()
+                if isinstance(value, torch.Tensor)
+            )
+            self.emit(
+                "transfer_complete",
+                transfer_id=transfer_id,
+                phase=command["phase"],
+                source=self.rank,
+                destination=self.rank,
+                total_bytes=total_bytes,
+                total_duration_ms=0.0,
+                groups=[],
+            )
+            return True
         if kind == "configure":
             self.load.role = command["role"]
             self.pool_scheduling = command.get("pool_scheduling", False)
             self.fast_lane = bool(command.get("fast_lane", False))
             self.urgent_first = bool(command.get("urgent_first", False))
             self.step_rows = command.get("step_rows")
+            self.chunk_level = bool(command.get("chunk_level", False))
         elif kind == "create":
             from PIL import Image
 
@@ -586,6 +615,17 @@ class ABotPhaseWorker:
                 self._poll_events()
                 self._activate()
                 ready_steps = self.runtime.ready_latent_steps()
+                if self.chunk_level:
+                    # Keep the originally admitted sibling cohort together
+                    # until its denoise chain reaches refresh.  This is the
+                    # strict chunk-level control for the StepSlice ablation.
+                    self._chunk_pinned.intersection_update(
+                        sid
+                        for sid, task in self.runtime._requests.items()
+                        if sid in self._metadata and not task.refreshing
+                    )
+                    if not self._chunk_pinned:
+                        self._chunk_pinned.clear()
                 # A single outstanding physical invocation is an execution
                 # credit. Keep processing IPC while it runs, then reconsider
                 # arrivals before enqueueing the next step on this stream.
@@ -598,6 +638,7 @@ class ABotPhaseWorker:
                         urgent_only=self.fast_lane,
                         urgent_first=self.urgent_first,
                         max_rows=self.step_rows,
+                        restrict_sessions=self._chunk_pinned or None,
                     )
                     if running and not compute_pending
                     else ()
@@ -611,6 +652,8 @@ class ABotPhaseWorker:
                     continue
                 tasks = [self.runtime._requests[sid] for sid in selected]
                 phase = "refresh" if tasks[0].refreshing else "denoise"
+                if self.chunk_level and phase == "denoise" and not self._chunk_pinned:
+                    self._chunk_pinned.update(selected)
                 start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
                 start.record()
                 outputs = self.runtime.step_latent_tasks([key for key in ready_steps if key.session_id in selected])
